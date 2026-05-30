@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -53,6 +55,24 @@ type OutboundHttpSessionClient = outbound_http_session::Client;
 #[derive(Clone)]
 struct AppContext {
     state: Arc<Mutex<PersistedState>>,
+}
+
+impl AppContext {
+    async fn snapshot(&self) -> PersistedState {
+        self.state.lock().await.clone()
+    }
+
+    async fn update_state(
+        &self,
+        update: impl FnOnce(&mut PersistedState) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().await;
+        let mut next = guard.clone();
+        update(&mut next)?;
+        save_state(&next).map_err(internal_error)?;
+        *guard = next;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +138,18 @@ struct Usage {
     total_tokens: u64,
 }
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestTotals {
+    requests: u64,
+    successes: u64,
+    errors: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    total_cost: f64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsPayload {
@@ -179,8 +211,8 @@ struct RpcGuard {
 }
 
 struct CollectingByteStream {
-    body: Arc<Mutex<Vec<u8>>>,
-    done: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    body: Rc<RefCell<Vec<u8>>>,
+    done: Rc<RefCell<Option<oneshot::Sender<()>>>>,
 }
 
 #[derive(Debug)]
@@ -247,8 +279,8 @@ impl util_capnp::byte_stream::Server for CollectingByteStream {
         params: util_capnp::byte_stream::WriteParams,
         _: util_capnp::byte_stream::WriteResults,
     ) -> Result<(), capnp::Error> {
-        let data = params.get()?.get_data()?.to_vec();
-        self.body.lock().await.extend_from_slice(&data);
+        let data = params.get()?.get_data()?;
+        self.body.borrow_mut().extend_from_slice(data);
         Ok(())
     }
 
@@ -257,7 +289,7 @@ impl util_capnp::byte_stream::Server for CollectingByteStream {
         _: util_capnp::byte_stream::DoneParams,
         _: util_capnp::byte_stream::DoneResults,
     ) -> Result<(), capnp::Error> {
-        if let Some(done) = self.done.lock().await.take() {
+        if let Some(done) = self.done.borrow_mut().take() {
             let _ = done.send(());
         }
         Ok(())
@@ -343,7 +375,7 @@ fn app_root() -> PathBuf {
 }
 
 async fn api_bootstrap(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
-    let state = context.state.lock().await.clone();
+    let state = context.snapshot().await;
     Ok(Json(json!({
         "downstreamCanonicalUrl": DOWNSTREAM_CANONICAL_URL,
         "outboundHttpQuery": powerbox_query_for_outbound_http(&state.provider.base_url)
@@ -354,34 +386,19 @@ async fn api_bootstrap(State(context): State<AppContext>) -> Result<Json<Value>,
 
 async fn api_stats() -> Result<Json<Value>, AppError> {
     let logs = load_request_log().map_err(internal_error)?;
-    let totals = logs.iter().fold(
-        json!({
-            "requests": 0_u64,
-            "successes": 0_u64,
-            "errors": 0_u64,
-            "promptTokens": 0_u64,
-            "completionTokens": 0_u64,
-            "totalTokens": 0_u64,
-            "totalCost": 0.0_f64,
-        }),
-        |mut acc, entry| {
-            acc["requests"] = json!(acc["requests"].as_u64().unwrap_or(0) + 1);
-            if entry.status == "success" {
-                acc["successes"] = json!(acc["successes"].as_u64().unwrap_or(0) + 1);
-            } else {
-                acc["errors"] = json!(acc["errors"].as_u64().unwrap_or(0) + 1);
-            }
-            acc["promptTokens"] =
-                json!(acc["promptTokens"].as_u64().unwrap_or(0) + entry.usage.prompt_tokens);
-            acc["completionTokens"] = json!(
-                acc["completionTokens"].as_u64().unwrap_or(0) + entry.usage.completion_tokens
-            );
-            acc["totalTokens"] =
-                json!(acc["totalTokens"].as_u64().unwrap_or(0) + entry.usage.total_tokens);
-            acc["totalCost"] = json!(acc["totalCost"].as_f64().unwrap_or(0.0) + entry.cost);
-            acc
-        },
-    );
+    let mut totals = RequestTotals::default();
+    for entry in &logs {
+        totals.requests += 1;
+        if entry.status == "success" {
+            totals.successes += 1;
+        } else {
+            totals.errors += 1;
+        }
+        totals.prompt_tokens += entry.usage.prompt_tokens;
+        totals.completion_tokens += entry.usage.completion_tokens;
+        totals.total_tokens += entry.usage.total_tokens;
+        totals.total_cost += entry.cost;
+    }
 
     Ok(Json(json!({
         "totals": totals,
@@ -407,71 +424,11 @@ async fn api_settings(
             .and_then(|value| value.system_prompt.as_ref())
             .is_some()
     );
-    let mut guard = context.state.lock().await;
-    let mut next = guard.clone();
     let mut token_to_drop = None;
 
-    if let Some(gateway) = payload.gateway {
-        if let Some(value) = gateway.model_allowlist {
-            next.gateway.model_allowlist = value;
-        }
-    }
-
-    if let Some(provider) = payload.provider {
-        if let Some(value) = provider.base_url {
-            let normalized = normalize_base_url(&value).map_err(|message| {
-                AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("Invalid provider base URL: {message}"),
-                )
-            })?;
-            next.provider.base_url = value;
-            if !next.network.saved_token.is_empty()
-                && normalize_base_url(&next.network.base_url).ok() != Some(normalized)
-            {
-                token_to_drop = clear_saved_network(&mut next.network);
-            }
-        }
-        if let Some(value) = provider.api_key {
-            if !value.trim().is_empty() {
-                next.provider.api_key = value;
-            }
-        }
-        if let Some(value) = provider.organization {
-            next.provider.organization = value;
-        }
-        if let Some(value) = provider.project {
-            next.provider.project = value;
-        }
-        if let Some(value) = provider.default_model {
-            next.provider.default_model = value;
-        }
-    }
-
-    if let Some(network) = payload.network {
-        if let Some(value) = network.save_label {
-            next.network.save_label = value;
-        }
-    }
-
-    if let Some(test_chat) = payload.test_chat {
-        if let Some(value) = test_chat.system_prompt {
-            next.test_chat.system_prompt = value;
-        }
-    }
-
-    save_state(&next).map_err(internal_error)?;
-    *guard = next;
-    eprintln!(
-        "settings saved: provider.base_url={} provider.organization={} provider.project={} provider.default_model={} gateway.model_allowlist={} network.save_label={}",
-        guard.provider.base_url,
-        guard.provider.organization,
-        guard.provider.project,
-        guard.provider.default_model,
-        guard.gateway.model_allowlist,
-        guard.network.save_label
-    );
-    drop(guard);
+    context
+        .update_state(|next| apply_settings_payload(next, payload, &mut token_to_drop))
+        .await?;
 
     if let Some(token) = token_to_drop {
         drop_saved_capability_best_effort(token).await;
@@ -486,7 +443,7 @@ async fn api_network_claim(
     Json(payload): Json<ClaimPayload>,
 ) -> Result<Json<Value>, AppError> {
     let session_id = sandstorm_session_id(&headers)?;
-    let current = context.state.lock().await.clone();
+    let current = context.snapshot().await;
     let save_label = if payload.save_label.trim().is_empty() {
         current.network.save_label.clone()
     } else {
@@ -498,39 +455,26 @@ async fn api_network_claim(
             format!("Configure a valid provider base URL before requesting outbound HTTP access: {message}"),
         )
     })?;
-    let request_token = payload.request_token.clone();
+    let request_token = payload.request_token;
     let save_label_for_claim = save_label.clone();
-    let session_id_for_claim = session_id.clone();
 
-    let saved_token = run_local_task(move || async move {
-        with_bridge_client(|bridge| async move {
-            claim_and_save_capability(
-                &bridge,
-                &session_id_for_claim,
-                &request_token,
-                &save_label_for_claim,
-            )
-            .await
-        })
-        .await
+    let saved_token = run_bridge_task(move |bridge| async move {
+        claim_and_save_capability(&bridge, &session_id, &request_token, &save_label_for_claim).await
     })
     .await
     .map_err(bad_gateway_error)?;
 
-    let mut guard = context.state.lock().await;
-    let mut next = guard.clone();
-    let token_to_drop = if next.network.saved_token.is_empty() {
-        None
-    } else {
-        Some(next.network.saved_token.clone())
-    };
-    next.network.saved_token = saved_token;
-    next.network.connected_at = Utc::now().to_rfc3339();
-    next.network.base_url = provider_base_url;
-    next.network.save_label = save_label;
-    save_state(&next).map_err(internal_error)?;
-    *guard = next;
-    drop(guard);
+    let mut token_to_drop = None;
+    context
+        .update_state(|next| {
+            token_to_drop = clear_saved_network(&mut next.network);
+            next.network.saved_token = saved_token;
+            next.network.connected_at = Utc::now().to_rfc3339();
+            next.network.base_url = provider_base_url;
+            next.network.save_label = save_label;
+            Ok(())
+        })
+        .await?;
 
     if let Some(token) = token_to_drop {
         drop_saved_capability_best_effort(token).await;
@@ -542,22 +486,25 @@ async fn api_network_claim(
 async fn api_network_disconnect(
     State(context): State<AppContext>,
 ) -> Result<Json<Value>, AppError> {
-    let mut guard = context.state.lock().await;
-    if !guard.network.saved_token.is_empty() {
-        let token = guard.network.saved_token.clone();
-        run_local_task(move || async move {
-            with_bridge_client(|bridge| async move { drop_saved_capability(&bridge, &token).await })
-                .await
+    let token = context.snapshot().await.network.saved_token;
+    if !token.is_empty() {
+        let token_to_drop = token.clone();
+        run_bridge_task(move |bridge| async move {
+            drop_saved_capability(&bridge, &token_to_drop).await
         })
         .await
         .map_err(bad_gateway_error)?;
     }
-    let mut next = guard.clone();
-    next.network.saved_token.clear();
-    next.network.connected_at.clear();
-    next.network.base_url.clear();
-    save_state(&next).map_err(internal_error)?;
-    *guard = next;
+
+    context
+        .update_state(|next| {
+            if next.network.saved_token == token {
+                clear_saved_network(&mut next.network);
+            }
+            Ok(())
+        })
+        .await?;
+
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -565,7 +512,7 @@ async fn api_test_chat(
     State(context): State<AppContext>,
     Json(payload): Json<TestChatPayload>,
 ) -> Result<Response<Body>, AppError> {
-    let state = context.state.lock().await.clone();
+    let state = context.snapshot().await;
     let model = payload
         .model
         .filter(|value| !value.trim().is_empty())
@@ -590,12 +537,13 @@ async fn api_conversation_descriptor() -> Result<Json<Value>, AppError> {
 }
 
 async fn api_models(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
-    let state = context.state.lock().await.clone();
+    let state = context.snapshot().await;
     let mut ids = allowed_models(&state);
     if ids.is_empty() {
         ids.push(state.provider.default_model.clone());
     }
 
+    let provider = provider_label(&state.provider.base_url);
     let data = ids
         .into_iter()
         .map(|id| {
@@ -603,7 +551,7 @@ async fn api_models(State(context): State<AppContext>) -> Result<Json<Value>, Ap
                 "id": id,
                 "object": "model",
                 "created": 0,
-                "owned_by": provider_label(&state.provider.base_url),
+                "owned_by": provider.as_str(),
             })
         })
         .collect::<Vec<_>>();
@@ -618,7 +566,7 @@ async fn api_chat_completions(
     State(context): State<AppContext>,
     Json(payload): Json<Value>,
 ) -> Result<Response<Body>, AppError> {
-    let state = context.state.lock().await.clone();
+    let state = context.snapshot().await;
     proxy_provider_request(&state, "/chat/completions", payload).await
 }
 
@@ -626,13 +574,13 @@ async fn api_responses(
     State(context): State<AppContext>,
     Json(payload): Json<Value>,
 ) -> Result<Response<Body>, AppError> {
-    let state = context.state.lock().await.clone();
+    let state = context.snapshot().await;
     proxy_provider_request(&state, "/responses", payload).await
 }
 
 async fn proxy_provider_request(
     state: &PersistedState,
-    provider_path: &str,
+    provider_path: &'static str,
     payload: Value,
 ) -> Result<Response<Body>, AppError> {
     if state.network.saved_token.trim().is_empty() {
@@ -670,21 +618,16 @@ async fn proxy_provider_request(
 
     let network_token = state.network.saved_token.clone();
     let provider_settings = state.provider.clone();
-    let provider_path_owned = provider_path.to_string();
-    let response = run_local_task(move || async move {
-        with_bridge_client(|bridge| async move {
-            let outbound_http =
-                restore_saved_outbound_http_session(&bridge, &network_token).await?;
-            let request_body = serde_json::to_vec(&payload)
-                .map_err(|err| format!("failed to encode request body: {err}"))?;
-            send_provider_request(
-                outbound_http,
-                &provider_settings,
-                &provider_path_owned,
-                request_body,
-            )
-            .await
-        })
+    let response = run_bridge_task(move |bridge| async move {
+        let outbound_http = restore_saved_outbound_http_session(&bridge, &network_token).await?;
+        let request_body = serde_json::to_vec(&payload)
+            .map_err(|err| format!("failed to encode request body: {err}"))?;
+        send_provider_request(
+            outbound_http,
+            &provider_settings,
+            provider_path,
+            request_body,
+        )
         .await
     })
     .await
@@ -696,7 +639,6 @@ async fn proxy_provider_request(
         .get(CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-    let text = String::from_utf8_lossy(&response.body).to_string();
     let parsed = serde_json::from_slice::<Value>(&response.body).ok();
     let usage = parsed.as_ref().map(normalize_usage).unwrap_or_default();
     let cost = parsed
@@ -735,7 +677,7 @@ async fn proxy_provider_request(
     let mut outgoing = Response::builder().status(response.status);
     outgoing = outgoing.header(CONTENT_TYPE, content_type);
     outgoing
-        .body(Body::from(text))
+        .body(Body::from(response.body))
         .map_err(|err| internal_error(format!("failed to build response: {err}")))
 }
 
@@ -774,6 +716,63 @@ fn clear_saved_network(network: &mut NetworkSettings) -> Option<String> {
     } else {
         Some(token)
     }
+}
+
+fn apply_settings_payload(
+    state: &mut PersistedState,
+    payload: SettingsPayload,
+    token_to_drop: &mut Option<String>,
+) -> Result<(), AppError> {
+    if let Some(gateway) = payload.gateway {
+        if let Some(value) = gateway.model_allowlist {
+            state.gateway.model_allowlist = value;
+        }
+    }
+
+    if let Some(provider) = payload.provider {
+        if let Some(value) = provider.base_url {
+            let normalized = normalize_base_url(&value).map_err(|message| {
+                AppError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid provider base URL: {message}"),
+                )
+            })?;
+            state.provider.base_url = value;
+            if !state.network.saved_token.is_empty()
+                && normalize_base_url(&state.network.base_url).ok() != Some(normalized)
+            {
+                *token_to_drop = clear_saved_network(&mut state.network);
+            }
+        }
+        if let Some(value) = provider.api_key {
+            if !value.trim().is_empty() {
+                state.provider.api_key = value;
+            }
+        }
+        if let Some(value) = provider.organization {
+            state.provider.organization = value;
+        }
+        if let Some(value) = provider.project {
+            state.provider.project = value;
+        }
+        if let Some(value) = provider.default_model {
+            state.provider.default_model = value;
+        }
+    }
+
+    if let Some(network) = payload.network {
+        if let Some(value) = network.save_label {
+            state.network.save_label = value;
+        }
+    }
+
+    if let Some(test_chat) = payload.test_chat {
+        if let Some(value) = test_chat.system_prompt {
+            state.test_chat.system_prompt = value;
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_dirs() -> Result<(), String> {
@@ -828,7 +827,9 @@ fn append_request_log(entry: RequestLogEntry) -> Result<(), String> {
 }
 
 fn normalize_usage(payload: &Value) -> Usage {
-    let usage = payload.get("usage").cloned().unwrap_or(Value::Null);
+    let Some(usage) = payload.get("usage") else {
+        return Usage::default();
+    };
     let prompt_tokens = usage
         .get("prompt_tokens")
         .and_then(Value::as_u64)
@@ -945,6 +946,15 @@ where
     .map_err(|err| format!("local runtime task failed: {err}"))?
 }
 
+async fn run_bridge_task<T, F, Fut>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(BridgeClient) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + 'static,
+{
+    run_local_task(move || async move { with_bridge_client(f).await }).await
+}
+
 async fn with_bridge_client<T, F, Fut>(f: F) -> Result<T, String>
 where
     F: FnOnce(BridgeClient) -> Fut,
@@ -1058,11 +1068,9 @@ async fn drop_saved_capability(bridge: &BridgeClient, token_hex: &str) -> Result
 }
 
 async fn drop_saved_capability_best_effort(token: String) {
-    let result = run_local_task(move || async move {
-        with_bridge_client(|bridge| async move { drop_saved_capability(&bridge, &token).await })
-            .await
-    })
-    .await;
+    let result =
+        run_bridge_task(move |bridge| async move { drop_saved_capability(&bridge, &token).await })
+            .await;
 
     if let Err(err) = result {
         eprintln!("failed to drop superseded saved capability: {err}");
@@ -1095,11 +1103,11 @@ async fn send_provider_request(
     provider_path: &str,
     body: Vec<u8>,
 ) -> Result<OutgoingResponse, String> {
-    let response_body = Arc::new(Mutex::new(Vec::new()));
+    let response_body = Rc::new(RefCell::new(Vec::new()));
     let (done_tx, done_rx) = oneshot::channel();
     let response_stream: util_capnp::byte_stream::Client = new_client(CollectingByteStream {
         body: response_body.clone(),
-        done: Arc::new(Mutex::new(Some(done_tx))),
+        done: Rc::new(RefCell::new(Some(done_tx))),
     });
 
     let mut request = outbound_http.request_request();
@@ -1181,7 +1189,7 @@ async fn send_provider_request(
             response_headers.append(name, value);
         }
     }
-    let body = response_body.lock().await.clone();
+    let body = std::mem::take(&mut *response_body.borrow_mut());
 
     Ok(OutgoingResponse {
         status,
