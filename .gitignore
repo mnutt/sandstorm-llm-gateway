@@ -1,0 +1,4 @@
+.codex/skills/sandstorm-app-author/
+/target
+*.spk
+/node_modules

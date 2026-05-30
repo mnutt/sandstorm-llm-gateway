@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LLM Proxy Gateway</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="desktop-bar">
+      <div class="desktop-badge">LLM Proxy Gateway</div>
+    </div>
+
+    <main class="shell app-layout">
+      <section class="main-column">
+        <section class="summary-grid">
+          <article class="summary-card">
+            <span class="summary-label">Requests</span>
+            <strong id="summary-requests">0</strong>
+            <span class="summary-note">Tracked Total</span>
+          </article>
+          <article class="summary-card">
+            <span class="summary-label">Tokens</span>
+            <strong id="summary-tokens">0</strong>
+            <span class="summary-note">Tracked Total</span>
+          </article>
+          <article class="summary-card">
+            <span class="summary-label">Cost Estimate</span>
+            <strong id="summary-cost">$0.00</strong>
+            <span class="summary-note">From Provider Usage</span>
+          </article>
+          <article class="summary-card">
+            <span class="summary-label">Errors</span>
+            <strong id="summary-errors">0%</strong>
+            <span class="summary-note">Recent Failure Rate</span>
+          </article>
+        </section>
+
+        <section class="panel">
+          <div class="window-bar">
+            <h2>Providers</h2>
+          </div>
+          <form id="settings-form">
+            <div class="provider-list">
+              <div class="provider-row">
+                <div class="provider-main">
+                  <strong id="provider-name">provider</strong>
+                  <span class="provider-status" id="provider-status">Needs Config</span>
+                </div>
+                <div class="provider-meta" id="provider-meta">0 models · 0 tokens</div>
+                <div class="provider-actions">
+                  <button type="button" class="toolbar-button" id="focus-provider">Edit</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="provider-config" id="provider-config">
+              <div class="grid two">
+                <label>
+                  Base URL
+                  <input type="text" name="provider.baseUrl" />
+                </label>
+                <label>
+                  Default Model
+                  <input type="text" name="provider.defaultModel" />
+                </label>
+              </div>
+              <div class="grid two">
+                <label>
+                  API Key
+                  <input type="password" name="provider.apiKey" autocomplete="off" placeholder="sk-..." />
+                  <span class="field-note" id="api-key-status"></span>
+                </label>
+                <label>
+                  Organization Header
+                  <input type="text" name="provider.organization" />
+                </label>
+              </div>
+              <div class="grid two">
+                <label>
+                  Project Header
+                  <input type="text" name="provider.project" />
+                </label>
+                <label>
+                  Model Allowlist
+                  <input type="text" name="gateway.modelAllowlist" />
+                </label>
+              </div>
+              <label>
+                System Prompt
+                <textarea name="testChat.systemPrompt" rows="3"></textarea>
+              </label>
+              <div class="actions">
+                <button type="submit">Save Provider</button>
+                <button type="button" class="secondary" id="cancel-provider-edit">Cancel</button>
+              </div>
+              <div class="status" id="save-status"></div>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel" id="test-chat-section">
+          <div class="window-bar">
+            <h2>Test Chat</h2>
+          </div>
+          <form id="chat-form">
+            <div class="grid two compact-grid">
+              <label>
+                Provider
+                <input type="text" id="chat-provider" readonly />
+              </label>
+              <label>
+                Model
+                <input type="text" name="model" placeholder="Leave blank to use the default model." />
+              </label>
+            </div>
+            <label>
+                Message
+              <textarea name="message" rows="4" placeholder="Ask a test question..."></textarea>
+            </label>
+            <button type="submit">Send Test Request</button>
+          </form>
+          <div class="test-meta" id="chat-meta">Response, latency, and token usage will appear below.</div>
+          <pre id="chat-output" class="output"></pre>
+        </section>
+
+        <section class="panel" id="recent-requests-section">
+          <div class="window-bar">
+            <h2>Recent Requests</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Provider</th>
+                  <th>Model</th>
+                  <th>Tokens</th>
+                  <th>ms</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="stats-table"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <aside class="sidebar-column">
+        <section class="panel sidebar-panel">
+          <div class="window-bar">
+            <h2>Network Capability</h2>
+          </div>
+          <div class="status" id="network-status"></div>
+          <div class="actions stacked-actions">
+            <button id="connect-network" type="button">Request Internet Access</button>
+            <button id="disconnect-network" type="button" class="secondary">Disconnect</button>
+          </div>
+        </section>
+      </aside>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
