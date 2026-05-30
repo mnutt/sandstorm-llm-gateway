@@ -2,3 +2,4 @@
 /target
 *.spk
 /node_modules
+/NvVars

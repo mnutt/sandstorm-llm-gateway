@@ -4,40 +4,41 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use bytes::Bytes;
 use capnp::capability::Rc as CapRc;
 use capnp::traits::HasTypeId;
-use capnp_rpc::{RpcSystem, new_client, rpc_twoparty_capnp, twoparty};
+use capnp_rpc::{new_client, rpc_twoparty_capnp, twoparty, RpcSystem};
 use chrono::Utc;
 use futures_util::io::AsyncReadExt as FuturesAsyncReadExt;
-use http_body_util::{BodyExt, Full};
-use hyper::Request as HyperRequest;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use sandstorm::grain_capnp;
-use sandstorm::ip_capnp;
 use sandstorm::powerbox_capnp;
 use sandstorm::sandstorm_http_bridge_capnp;
-use sandstorm::util_capnp;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use serde_json::{json, Value};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::runtime::Builder;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::LocalSet;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tower_http::services::ServeDir;
 use url::Url;
+
+mod util_capnp {
+    pub use sandstorm::util_capnp::*;
+}
+
+mod outbound_http_session_capnp {
+    #![allow(dead_code)]
+    include!(concat!(env!("OUT_DIR"), "/outbound_http_session_capnp.rs"));
+}
+
+use outbound_http_session_capnp::outbound_http_session;
 
 const PORT: u16 = 8000;
 const DEFAULT_APP_ROOT: &str = "/opt/app";
@@ -45,6 +46,9 @@ const DATA_DIR: &str = "/var/llm-proxy";
 const APP_STATE_PATH: &str = "/var/llm-proxy/app-state.json";
 const REQUEST_LOG_PATH: &str = "/var/llm-proxy/request-log.json";
 const DOWNSTREAM_CANONICAL_URL: &str = "https://sandstorm.io/llm-conversation-api/v1alpha1";
+const OUTBOUND_HTTP_METHOD: outbound_http_session::Method = outbound_http_session::Method::Post;
+
+type OutboundHttpSessionClient = outbound_http_session::Client;
 
 #[derive(Clone)]
 struct AppContext {
@@ -79,6 +83,8 @@ struct ProviderSettings {
 struct NetworkSettings {
     saved_token: String,
     connected_at: String,
+    #[serde(default)]
+    base_url: String,
     save_label: String,
 }
 
@@ -172,14 +178,9 @@ struct RpcGuard {
     _task: tokio::task::JoinHandle<()>,
 }
 
-struct SandstormStream {
-    io: DuplexStream,
-    _downstream: util_capnp::byte_stream::Client,
-    _pump: tokio::task::JoinHandle<()>,
-}
-
-struct ForwardingByteStream {
-    writer: Arc<Mutex<tokio::io::WriteHalf<DuplexStream>>>,
+struct CollectingByteStream {
+    body: Arc<Mutex<Vec<u8>>>,
+    done: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 #[derive(Debug)]
@@ -227,31 +228,27 @@ impl Default for PersistedState {
             network: NetworkSettings {
                 saved_token: String::new(),
                 connected_at: String::new(),
-                save_label: "outbound network access for llm provider".to_string(),
+                base_url: String::new(),
+                save_label: "outbound HTTP access for llm provider".to_string(),
             },
             test_chat: TestChatSettings {
                 system_prompt: "You are a concise assistant.".to_string(),
             },
             notes: Notes {
-                network_capability_warning: "This grain uses a raw IpNetwork capability because direct OpenAI-style bearer authentication conflicts with Sandstorm's HTTP ApiSession authorization routing.".to_string(),
+                network_capability_warning: "This grain uses a Sandstorm outbound HTTP capability scoped to the configured upstream provider base URL.".to_string(),
             },
         }
     }
 }
 
-impl util_capnp::byte_stream::Server for ForwardingByteStream {
+impl util_capnp::byte_stream::Server for CollectingByteStream {
     async fn write(
         self: CapRc<Self>,
         params: util_capnp::byte_stream::WriteParams,
         _: util_capnp::byte_stream::WriteResults,
     ) -> Result<(), capnp::Error> {
-        let writer = self.writer.clone();
         let data = params.get()?.get_data()?.to_vec();
-        let mut guard = writer.lock().await;
-        guard
-            .write_all(&data)
-            .await
-            .map_err(|err| capnp::Error::failed(format!("byte stream write failed: {err}")))?;
+        self.body.lock().await.extend_from_slice(&data);
         Ok(())
     }
 
@@ -260,12 +257,9 @@ impl util_capnp::byte_stream::Server for ForwardingByteStream {
         _: util_capnp::byte_stream::DoneParams,
         _: util_capnp::byte_stream::DoneResults,
     ) -> Result<(), capnp::Error> {
-        let writer = self.writer.clone();
-        let mut guard = writer.lock().await;
-        guard
-            .shutdown()
-            .await
-            .map_err(|err| capnp::Error::failed(format!("byte stream shutdown failed: {err}")))?;
+        if let Some(done) = self.done.lock().await.take() {
+            let _ = done.send(());
+        }
         Ok(())
     }
 
@@ -308,12 +302,24 @@ fn run() -> Result<(), String> {
             .route("/api/network/claim", post(api_network_claim))
             .route("/api/network/disconnect", post(api_network_disconnect))
             .route("/api/test-chat", post(api_test_chat))
-            .route("/conversation/.well-known/llm-conversation-api", get(api_conversation_descriptor))
-            .route("/conversation//.well-known/llm-conversation-api", get(api_conversation_descriptor))
+            .route(
+                "/conversation/.well-known/llm-conversation-api",
+                get(api_conversation_descriptor),
+            )
+            .route(
+                "/conversation//.well-known/llm-conversation-api",
+                get(api_conversation_descriptor),
+            )
             .route("/conversation/v1/models", get(api_models))
             .route("/conversation//v1/models", get(api_models))
-            .route("/conversation/v1/chat/completions", post(api_chat_completions))
-            .route("/conversation//v1/chat/completions", post(api_chat_completions))
+            .route(
+                "/conversation/v1/chat/completions",
+                post(api_chat_completions),
+            )
+            .route(
+                "/conversation//v1/chat/completions",
+                post(api_chat_completions),
+            )
             .route("/conversation/v1/responses", post(api_responses))
             .route("/conversation//v1/responses", post(api_responses))
             .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
@@ -340,7 +346,7 @@ async fn api_bootstrap(State(context): State<AppContext>) -> Result<Json<Value>,
     let state = context.state.lock().await.clone();
     Ok(Json(json!({
         "downstreamCanonicalUrl": DOWNSTREAM_CANONICAL_URL,
-        "ipNetworkQuery": powerbox_query_for_interface(ip_capnp::ip_network::Client::TYPE_ID)
+        "outboundHttpQuery": powerbox_query_for_outbound_http(&state.provider.base_url)
             .map_err(internal_error)?,
         "state": sanitize_state(&state),
     })))
@@ -365,9 +371,13 @@ async fn api_stats() -> Result<Json<Value>, AppError> {
             } else {
                 acc["errors"] = json!(acc["errors"].as_u64().unwrap_or(0) + 1);
             }
-            acc["promptTokens"] = json!(acc["promptTokens"].as_u64().unwrap_or(0) + entry.usage.prompt_tokens);
-            acc["completionTokens"] = json!(acc["completionTokens"].as_u64().unwrap_or(0) + entry.usage.completion_tokens);
-            acc["totalTokens"] = json!(acc["totalTokens"].as_u64().unwrap_or(0) + entry.usage.total_tokens);
+            acc["promptTokens"] =
+                json!(acc["promptTokens"].as_u64().unwrap_or(0) + entry.usage.prompt_tokens);
+            acc["completionTokens"] = json!(
+                acc["completionTokens"].as_u64().unwrap_or(0) + entry.usage.completion_tokens
+            );
+            acc["totalTokens"] =
+                json!(acc["totalTokens"].as_u64().unwrap_or(0) + entry.usage.total_tokens);
             acc["totalCost"] = json!(acc["totalCost"].as_f64().unwrap_or(0.0) + entry.cost);
             acc
         },
@@ -399,6 +409,7 @@ async fn api_settings(
     );
     let mut guard = context.state.lock().await;
     let mut next = guard.clone();
+    let mut token_to_drop = None;
 
     if let Some(gateway) = payload.gateway {
         if let Some(value) = gateway.model_allowlist {
@@ -408,7 +419,18 @@ async fn api_settings(
 
     if let Some(provider) = payload.provider {
         if let Some(value) = provider.base_url {
+            let normalized = normalize_base_url(&value).map_err(|message| {
+                AppError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid provider base URL: {message}"),
+                )
+            })?;
             next.provider.base_url = value;
+            if !next.network.saved_token.is_empty()
+                && normalize_base_url(&next.network.base_url).ok() != Some(normalized)
+            {
+                token_to_drop = clear_saved_network(&mut next.network);
+            }
         }
         if let Some(value) = provider.api_key {
             if !value.trim().is_empty() {
@@ -449,6 +471,11 @@ async fn api_settings(
         guard.gateway.model_allowlist,
         guard.network.save_label
     );
+    drop(guard);
+
+    if let Some(token) = token_to_drop {
+        drop_saved_capability_best_effort(token).await;
+    }
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -461,17 +488,23 @@ async fn api_network_claim(
     let session_id = sandstorm_session_id(&headers)?;
     let current = context.state.lock().await.clone();
     let save_label = if payload.save_label.trim().is_empty() {
-        current.network.save_label
+        current.network.save_label.clone()
     } else {
         payload.save_label
     };
+    let provider_base_url = normalize_base_url(&current.provider.base_url).map_err(|message| {
+        AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Configure a valid provider base URL before requesting outbound HTTP access: {message}"),
+        )
+    })?;
     let request_token = payload.request_token.clone();
     let save_label_for_claim = save_label.clone();
     let session_id_for_claim = session_id.clone();
 
     let saved_token = run_local_task(move || async move {
         with_bridge_client(|bridge| async move {
-            claim_and_save_ip_network(
+            claim_and_save_capability(
                 &bridge,
                 &session_id_for_claim,
                 &request_token,
@@ -486,16 +519,29 @@ async fn api_network_claim(
 
     let mut guard = context.state.lock().await;
     let mut next = guard.clone();
+    let token_to_drop = if next.network.saved_token.is_empty() {
+        None
+    } else {
+        Some(next.network.saved_token.clone())
+    };
     next.network.saved_token = saved_token;
     next.network.connected_at = Utc::now().to_rfc3339();
+    next.network.base_url = provider_base_url;
     next.network.save_label = save_label;
     save_state(&next).map_err(internal_error)?;
     *guard = next;
+    drop(guard);
+
+    if let Some(token) = token_to_drop {
+        drop_saved_capability_best_effort(token).await;
+    }
 
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn api_network_disconnect(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
+async fn api_network_disconnect(
+    State(context): State<AppContext>,
+) -> Result<Json<Value>, AppError> {
     let mut guard = context.state.lock().await;
     if !guard.network.saved_token.is_empty() {
         let token = guard.network.saved_token.clone();
@@ -503,12 +549,13 @@ async fn api_network_disconnect(State(context): State<AppContext>) -> Result<Jso
             with_bridge_client(|bridge| async move { drop_saved_capability(&bridge, &token).await })
                 .await
         })
-            .await
-            .map_err(bad_gateway_error)?;
+        .await
+        .map_err(bad_gateway_error)?;
     }
     let mut next = guard.clone();
     next.network.saved_token.clear();
     next.network.connected_at.clear();
+    next.network.base_url.clear();
     save_state(&next).map_err(internal_error)?;
     *guard = next;
     Ok(Json(json!({ "ok": true })))
@@ -600,6 +647,19 @@ async fn proxy_provider_request(
             "Configure an API key before invoking the gateway.",
         ));
     }
+    let provider_base_url = normalize_base_url(&state.provider.base_url).map_err(|message| {
+        AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid provider base URL: {message}"),
+        )
+    })?;
+    let connected_base_url = normalize_base_url(&state.network.base_url).unwrap_or_default();
+    if connected_base_url != provider_base_url {
+        return Err(AppError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "Reconnect outbound HTTP access after changing the provider base URL.",
+        ));
+    }
     let requested_model = payload
         .get("model")
         .and_then(Value::as_str)
@@ -613,10 +673,17 @@ async fn proxy_provider_request(
     let provider_path_owned = provider_path.to_string();
     let response = run_local_task(move || async move {
         with_bridge_client(|bridge| async move {
-            let ip_network = restore_saved_ip_network(&bridge, &network_token).await?;
+            let outbound_http =
+                restore_saved_outbound_http_session(&bridge, &network_token).await?;
             let request_body = serde_json::to_vec(&payload)
                 .map_err(|err| format!("failed to encode request body: {err}"))?;
-            send_provider_request(ip_network, &provider_settings, &provider_path_owned, request_body).await
+            send_provider_request(
+                outbound_http,
+                &provider_settings,
+                &provider_path_owned,
+                request_body,
+            )
+            .await
         })
         .await
     })
@@ -631,10 +698,7 @@ async fn proxy_provider_request(
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
     let text = String::from_utf8_lossy(&response.body).to_string();
     let parsed = serde_json::from_slice::<Value>(&response.body).ok();
-    let usage = parsed
-        .as_ref()
-        .map(normalize_usage)
-        .unwrap_or_default();
+    let usage = parsed.as_ref().map(normalize_usage).unwrap_or_default();
     let cost = parsed
         .as_ref()
         .and_then(|value| value.get("usage"))
@@ -644,7 +708,10 @@ async fn proxy_provider_request(
         .unwrap_or(0.0);
 
     let entry = RequestLogEntry {
-        id: format!("log-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default()),
+        id: format!(
+            "log-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ),
         timestamp: Utc::now().to_rfc3339(),
         provider: provider_name,
         model: parsed
@@ -689,12 +756,24 @@ fn sanitize_state(state: &PersistedState) -> Value {
         "network": {
             "savedToken": if state.network.saved_token.is_empty() { "" } else { "connected" },
             "connectedAt": state.network.connected_at,
+            "baseUrl": state.network.base_url,
             "saveLabel": state.network.save_label,
         },
         "testChat": {
             "systemPrompt": state.test_chat.system_prompt,
         },
     })
+}
+
+fn clear_saved_network(network: &mut NetworkSettings) -> Option<String> {
+    let token = std::mem::take(&mut network.saved_token);
+    network.connected_at.clear();
+    network.base_url.clear();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
 }
 
 fn ensure_dirs() -> Result<(), String> {
@@ -728,7 +807,9 @@ fn load_request_log() -> Result<Vec<RequestLogEntry>, String> {
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|err| format!("failed to parse request log {REQUEST_LOG_PATH}: {err}")),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(format!("failed to read request log {REQUEST_LOG_PATH}: {err}")),
+        Err(err) => Err(format!(
+            "failed to read request log {REQUEST_LOG_PATH}: {err}"
+        )),
     }
 }
 
@@ -785,7 +866,9 @@ fn allowed_models(state: &PersistedState) -> Vec<String> {
         .collect::<Vec<_>>();
 
     if !state.provider.default_model.trim().is_empty()
-        && !models.iter().any(|value| value == &state.provider.default_model)
+        && !models
+            .iter()
+            .any(|value| value == &state.provider.default_model)
     {
         models.insert(0, state.provider.default_model.clone());
     }
@@ -798,18 +881,49 @@ fn sandstorm_session_id(headers: &HeaderMap) -> Result<String, AppError> {
         .get("x-sandstorm-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "Missing X-Sandstorm-Session-Id header."))
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::BAD_REQUEST,
+                "Missing X-Sandstorm-Session-Id header.",
+            )
+        })
 }
 
-fn powerbox_query_for_interface(type_id: u64) -> Result<String, String> {
+fn powerbox_query_for_outbound_http(base_url: &str) -> Result<String, String> {
     let mut message = capnp::message::Builder::new_default();
     let mut descriptor = message.init_root::<powerbox_capnp::powerbox_descriptor::Builder<'_>>();
     let mut tags = descriptor.reborrow().init_tags(1);
-    tags.reborrow().get(0).set_id(type_id);
+    let mut tag = tags.reborrow().get(0);
+    tag.set_id(OutboundHttpSessionClient::TYPE_ID);
+    let value = tag.init_value();
+    let mut powerbox_tag = value.init_as::<outbound_http_session::powerbox_tag::Builder<'_>>();
+    powerbox_tag.set_base_url(&normalize_base_url(base_url)?);
+    let mut methods = powerbox_tag.reborrow().init_methods(1);
+    methods.set(0, OUTBOUND_HTTP_METHOD);
     let mut bytes = Vec::new();
     capnp::serialize_packed::write_message(&mut bytes, &message)
         .map_err(|err| format!("failed to encode powerbox query: {err}"))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn normalize_base_url(base_url: &str) -> Result<String, String> {
+    let parsed = Url::parse(base_url.trim()).map_err(|err| format!("{err}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("URL must use http or https".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL must include a host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not include credentials".to_string());
+    }
+    if parsed.query().is_some() {
+        return Err("URL must not include a query string".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("URL must not include a fragment".to_string());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 async fn run_local_task<T, F, Fut>(factory: F) -> Result<T, String>
@@ -877,7 +991,7 @@ where
     result
 }
 
-async fn claim_and_save_ip_network(
+async fn claim_and_save_capability(
     bridge: &BridgeClient,
     session_id: &str,
     request_token: &str,
@@ -943,10 +1057,22 @@ async fn drop_saved_capability(bridge: &BridgeClient, token_hex: &str) -> Result
     Ok(())
 }
 
-async fn restore_saved_ip_network(
+async fn drop_saved_capability_best_effort(token: String) {
+    let result = run_local_task(move || async move {
+        with_bridge_client(|bridge| async move { drop_saved_capability(&bridge, &token).await })
+            .await
+    })
+    .await;
+
+    if let Err(err) = result {
+        eprintln!("failed to drop superseded saved capability: {err}");
+    }
+}
+
+async fn restore_saved_outbound_http_session(
     bridge: &BridgeClient,
     token_hex: &str,
-) -> Result<ip_capnp::ip_network::Client, String> {
+) -> Result<OutboundHttpSessionClient, String> {
     let token = hex_decode(token_hex)?;
     let mut request = bridge.sandstorm_api.restore_request();
     request.get().set_token(&token);
@@ -959,205 +1085,108 @@ async fn restore_saved_ip_network(
         .get()
         .map_err(|err| format!("failed to decode restore() response: {err}"))?
         .get_cap()
-        .get_as_capability::<ip_capnp::ip_network::Client>()
-        .map_err(|err| format!("saved capability is not a usable IpNetwork: {err}"))
+        .get_as_capability::<OutboundHttpSessionClient>()
+        .map_err(|err| format!("saved capability is not a usable OutboundHttpSession: {err}"))
 }
 
 async fn send_provider_request(
-    ip_network: ip_capnp::ip_network::Client,
+    outbound_http: OutboundHttpSessionClient,
     provider: &ProviderSettings,
     provider_path: &str,
     body: Vec<u8>,
 ) -> Result<OutgoingResponse, String> {
-    let base_url = Url::parse(&provider.base_url)
-        .map_err(|err| format!("invalid provider base URL {}: {err}", provider.base_url))?;
-    let target_url = base_url
-        .join(provider_path.trim_start_matches('/'))
-        .map_err(|err| format!("failed to resolve provider path {provider_path}: {err}"))?;
-    let host = target_url
-        .host_str()
-        .ok_or_else(|| format!("provider URL has no host: {target_url}"))?
-        .to_string();
-    let port = target_url
-        .port_or_known_default()
-        .ok_or_else(|| format!("provider URL has no usable port: {target_url}"))?;
-    let request_uri = match target_url.query() {
-        Some(query) => format!("{}?{query}", target_url.path()),
-        None => target_url.path().to_string(),
-    };
-    let host_header = if target_url.port().is_some() {
-        format!("{host}:{port}")
-    } else {
-        host.clone()
-    };
-    let stream = open_ip_network_stream(ip_network, &host, port).await?;
-
-    if target_url.scheme() == "https" {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|err| format!("invalid tls server name {host}: {err}"))?;
-        let tls = TlsConnector::from(Arc::new(config))
-            .connect(server_name, stream.io)
-            .await
-            .map_err(|err| format!("tls connection failed: {err}"))?;
-        send_http_request_over_io(
-            TokioIo::new(tls),
-            provider,
-            &host_header,
-            &request_uri,
-            body,
-        )
-        .await
-    } else {
-        send_http_request_over_io(
-            TokioIo::new(stream.io),
-            provider,
-            &host_header,
-            &request_uri,
-            body,
-        )
-        .await
-    }
-}
-
-async fn send_http_request_over_io<T>(
-    io: TokioIo<T>,
-    provider: &ProviderSettings,
-    host_header: &str,
-    request_uri: &str,
-    body: Vec<u8>,
-) -> Result<OutgoingResponse, String>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
-{
-    let (mut sender, connection) = http1::handshake(io)
-        .await
-        .map_err(|err| format!("http handshake failed: {err}"))?;
-    tokio::task::spawn_local(async move {
-        let _ = connection.await;
+    let response_body = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = oneshot::channel();
+    let response_stream: util_capnp::byte_stream::Client = new_client(CollectingByteStream {
+        body: response_body.clone(),
+        done: Arc::new(Mutex::new(Some(done_tx))),
     });
 
-    let mut request = HyperRequest::builder()
-        .method(Method::POST)
-        .uri(request_uri)
-        .header(HOST, host_header)
-        .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {}", provider.api_key));
+    let mut request = outbound_http.request_request();
+    request.get().set_method(OUTBOUND_HTTP_METHOD);
+    request
+        .get()
+        .set_path(provider_path.trim_start_matches('/'));
+    request.get().set_body(&body);
+    request.get().set_response_stream(response_stream);
+
+    let header_count = 2
+        + usize::from(!provider.organization.trim().is_empty())
+        + usize::from(!provider.project.trim().is_empty());
+    let mut headers = request.get().init_headers(header_count as u32);
+    headers.reborrow().get(0).set_name(CONTENT_TYPE.as_str());
+    headers.reborrow().get(0).set_value("application/json");
+    headers.reborrow().get(1).set_name(AUTHORIZATION.as_str());
+    headers
+        .reborrow()
+        .get(1)
+        .set_value(format!("Bearer {}", provider.api_key));
+
+    let mut next_header = 2;
 
     if !provider.organization.trim().is_empty() {
-        request = request.header("OpenAI-Organization", provider.organization.as_str());
+        headers
+            .reborrow()
+            .get(next_header)
+            .set_name("OpenAI-Organization");
+        headers
+            .reborrow()
+            .get(next_header)
+            .set_value(provider.organization.as_str());
+        next_header += 1;
     }
     if !provider.project.trim().is_empty() {
-        request = request.header("OpenAI-Project", provider.project.as_str());
+        headers
+            .reborrow()
+            .get(next_header)
+            .set_name("OpenAI-Project");
+        headers
+            .reborrow()
+            .get(next_header)
+            .set_value(provider.project.as_str());
     }
 
-    let request = request
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|err| format!("failed to build provider request: {err}"))?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|err| format!("provider request failed: {err}"))?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|err| format!("failed to read provider response body: {err}"))?
-        .to_bytes()
-        .to_vec();
-
-    Ok(OutgoingResponse { status, headers, body })
-}
-
-async fn open_ip_network_stream(
-    ip_network: ip_capnp::ip_network::Client,
-    host: &str,
-    port: u16,
-) -> Result<SandstormStream, String> {
-    let mut host_request = ip_network.get_remote_host_by_name_request();
-    host_request.get().set_address(host);
-    let host_response = host_request
+    let response = request
         .send()
         .promise
         .await
-        .map_err(|err| format!("IpNetwork.getRemoteHostByName() failed: {err}"))?;
-    let remote_host = host_response
+        .map_err(|err| format!("OutboundHttpSession.request() failed: {err}"))?;
+    let response_reader = response
         .get()
-        .map_err(|err| format!("failed to decode getRemoteHostByName() response: {err}"))?
-        .get_host()
-        .map_err(|err| format!("getRemoteHostByName() returned no host: {err}"))?;
-
-    let mut port_request = remote_host.get_tcp_port_request();
-    port_request.get().set_port_num(port);
-    let port_response = port_request
-        .send()
-        .promise
+        .map_err(|err| format!("failed to decode outbound HTTP response: {err}"))?;
+    done_rx
         .await
-        .map_err(|err| format!("IpRemoteHost.getTcpPort() failed: {err}"))?;
-    let tcp_port = port_response
-        .get()
-        .map_err(|err| format!("failed to decode getTcpPort() response: {err}"))?
-        .get_port()
-        .map_err(|err| format!("getTcpPort() returned no port: {err}"))?;
+        .map_err(|err| format!("outbound HTTP response stream ended unexpectedly: {err}"))?;
 
-    let (app_io, bridge_io) = tokio::io::duplex(64 * 1024);
-    let (bridge_reader, bridge_writer) = tokio::io::split(bridge_io);
-    let downstream_writer = Arc::new(Mutex::new(bridge_writer));
-    let downstream: util_capnp::byte_stream::Client = new_client(ForwardingByteStream {
-        writer: downstream_writer.clone(),
-    });
-
-    let mut connect_request = tcp_port.connect_request();
-    connect_request.get().set_downstream(downstream.clone());
-    let connect_response = connect_request
-        .send()
-        .promise
-        .await
-        .map_err(|err| format!("TcpPort.connect() failed: {err}"))?;
-    let upstream = connect_response
-        .get()
-        .map_err(|err| format!("failed to decode connect() response: {err}"))?
-        .get_upstream()
-        .map_err(|err| format!("connect() returned no upstream stream: {err}"))?;
-
-    let pump = tokio::task::spawn_local(async move {
-        let mut reader = bridge_reader;
-        let mut buffer = vec![0_u8; 16 * 1024];
-        loop {
-            let count = match reader.read(&mut buffer).await {
-                Ok(count) => count,
-                Err(err) => {
-                    eprintln!("sandstorm stream pump read failed: {err}");
-                    break;
-                }
-            };
-            if count == 0 {
-                let done_request = upstream.done_request();
-                if let Err(err) = done_request.send().promise.await {
-                    eprintln!("sandstorm stream pump done failed: {err}");
-                }
-                break;
-            }
-
-            let mut write_request = upstream.write_request();
-            write_request.get().set_data(&buffer[..count]);
-            if let Err(err) = write_request.send().promise.await {
-                eprintln!("sandstorm stream pump write failed: {err}");
-                break;
-            }
+    let status = StatusCode::from_u16(response_reader.get_status_code())
+        .map_err(|err| format!("provider returned invalid HTTP status: {err}"))?;
+    let mut response_headers = HeaderMap::new();
+    for header in response_reader
+        .get_headers()
+        .map_err(|err| format!("failed to read outbound HTTP response headers: {err}"))?
+        .iter()
+    {
+        let name = header
+            .get_name()
+            .map_err(|err| format!("failed to read response header name: {err}"))?;
+        let value = header
+            .get_value()
+            .map_err(|err| format!("failed to read response header value: {err}"))?
+            .to_str()
+            .map_err(|err| format!("response header value is not utf-8: {err}"))?;
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            response_headers.append(name, value);
         }
-    });
+    }
+    let body = response_body.lock().await.clone();
 
-    Ok(SandstormStream {
-        io: app_io,
-        _downstream: downstream,
-        _pump: pump,
+    Ok(OutgoingResponse {
+        status,
+        headers: response_headers,
+        body,
     })
 }
 
@@ -1176,7 +1205,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err("saved capability token is not valid hex".to_string());
     }
     let mut bytes = Vec::with_capacity(value.len() / 2);
@@ -1199,7 +1228,7 @@ fn bad_gateway_error(message: String) -> AppError {
     if message.contains("no such token") {
         return AppError::new(
             StatusCode::PRECONDITION_FAILED,
-            "Saved network capability is no longer valid. Reconnect the upstream provider/network capability.",
+            "Saved outbound HTTP capability is no longer valid. Reconnect the upstream provider capability.",
         );
     }
     AppError::new(StatusCode::BAD_GATEWAY, message)

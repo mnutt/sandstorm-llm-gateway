@@ -13,7 +13,7 @@ echo localhost > /etc/hostname
 hostname localhost
 . /opt/app/.sandstorm/.generated/runtime.env
 
-SANDSTORM_INSTALL_SCRIPT_URL="https://install.sandstorm.io/"
+SANDSTORM_INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/mnutt/sandstorm/refs/heads/default-mongo-7/install.sh"
 SANDSTORM_PACKAGE_URL="${SANDSTORM_DOWNLOAD_URL:-}"
 
 # Grub updates don't silent install well
@@ -94,6 +94,12 @@ sudo sed --in-place='' \
         --expression="s#^BASE_URL=.*#BASE_URL=${SANDSTORM_BASE_URL}#" \
         --expression="s#^WILDCARD_HOST=.*#WILDCARD_HOST=${SANDSTORM_WILDCARD_HOST}#" \
         /opt/sandstorm/sandstorm.conf
+
+if [[ -n "${SANDSTORM_PACKAGE_URL}" ]]; then
+    sudo sed --in-place='' \
+	--expression='s/^UPDATE_CHANNEL=.*/UPDATE_CHANNEL=none/' \
+	/opt/sandstorm/sandstorm.conf
+fi
 
 # Force vagrant-spk to use the strict CSP, see sandstorm#3424 for details.
 echo 'ALLOW_LEGACY_RELAXED_CSP=false' >> /opt/sandstorm/sandstorm.conf

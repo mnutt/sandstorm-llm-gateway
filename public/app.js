@@ -194,7 +194,7 @@ function renderBootstrap(data) {
   setStatus(
     "#network-status",
     data.state.network.savedToken
-      ? "Connected. Direct outbound HTTPS is enabled."
+      ? `Connected to outbound HTTP for ${providerDisplayName(data.state.network.baseUrl)}.`
       : `Not connected. Exported downstream canonical URL: ${data.downstreamCanonicalUrl}`
   );
 }
@@ -241,12 +241,12 @@ function wirePowerbox() {
         },
         body: JSON.stringify({
           requestToken: event.data.token,
-          saveLabel: "outbound network access for llm provider"
+          saveLabel: "outbound HTTP access for llm provider"
         })
       })
         .then(async () => {
           await refreshBootstrap();
-          setStatus("#network-status", "Internet access capability connected.");
+          setStatus("#network-status", "Outbound HTTP capability connected.");
         })
         .catch((error) => {
           setStatus("#network-status", error.message, true);
@@ -258,9 +258,9 @@ function wirePowerbox() {
       {
         powerboxRequest: {
           rpcId,
-          query: [state.bootstrap.ipNetworkQuery],
+          query: [state.bootstrap.outboundHttpQuery],
           saveLabel: {
-            defaultText: "outbound network access for llm provider"
+            defaultText: "outbound HTTP access for llm provider"
           }
         }
       },
