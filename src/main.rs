@@ -578,10 +578,33 @@ async fn api_responses(
     proxy_provider_request(&state, "/responses", payload).await
 }
 
+fn apply_default_model(payload: &mut Value, default_model: &str) -> Result<String, AppError> {
+    let object = payload.as_object_mut().ok_or_else(|| {
+        AppError::new(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object.",
+        )
+    })?;
+    let model = match object.get("model") {
+        None | Some(Value::Null) => default_model,
+        Some(Value::String(model)) if model.trim().is_empty() => default_model,
+        Some(Value::String(model)) => model.as_str(),
+        Some(_) => {
+            return Err(AppError::new(
+                StatusCode::BAD_REQUEST,
+                "Model must be a string.",
+            ))
+        }
+    }
+    .to_string();
+    object.insert("model".to_string(), Value::String(model.clone()));
+    Ok(model)
+}
+
 async fn proxy_provider_request(
     state: &PersistedState,
     provider_path: &'static str,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Response<Body>, AppError> {
     if state.network.saved_token.trim().is_empty() {
         return Err(AppError::new(
@@ -608,11 +631,8 @@ async fn proxy_provider_request(
             "Reconnect outbound HTTP access after changing the provider base URL.",
         ));
     }
-    let requested_model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or(&state.provider.default_model)
-        .to_string();
+    // Apply the fallback to the forwarded body, not just the request log.
+    let requested_model = apply_default_model(&mut payload, &state.provider.default_model)?;
     let started = std::time::Instant::now();
     let provider_name = provider_label(&state.provider.base_url);
 
@@ -1261,4 +1281,43 @@ struct OutgoingResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn missing_null_and_blank_models_use_the_default_in_the_forwarded_body() {
+        for mut payload in [
+            json!({"messages": [], "stream": true}),
+            json!({"model": null, "messages": [], "stream": true}),
+            json!({"model": "  ", "messages": [], "stream": true}),
+        ] {
+            let model = apply_default_model(&mut payload, "gpt-6-luna").unwrap();
+            assert_eq!(model, "gpt-6-luna");
+            let forwarded: Value =
+                serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
+            assert_eq!(forwarded["model"], "gpt-6-luna");
+            assert_eq!(forwarded["messages"], json!([]));
+            assert_eq!(forwarded["stream"], true);
+        }
+    }
+
+    #[test]
+    fn explicit_model_is_preserved() {
+        let mut payload = json!({"model": "chosen-model", "input": "hello"});
+        assert_eq!(
+            apply_default_model(&mut payload, "gpt-6-luna").unwrap(),
+            "chosen-model"
+        );
+        assert_eq!(payload, json!({"model": "chosen-model", "input": "hello"}));
+    }
+
+    #[test]
+    fn invalid_body_or_model_is_rejected() {
+        for mut payload in [json!([]), json!(null), json!({"model": 42})] {
+            assert!(apply_default_model(&mut payload, "gpt-6-luna").is_err());
+        }
+    }
 }
