@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>OpenAI Gateway</title>
+    <title>Conversation Gateway</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="desktop-bar">
-      <div class="desktop-badge">OpenAI Gateway</div>
+      <div class="desktop-badge">Conversation Gateway</div>
     </div>
 
     <main class="shell app-layout">
@@ -65,7 +65,13 @@
                   <input type="text" name="provider.defaultModel" />
                 </label>
               </div>
-              <p class="field-note">Enter your API key in Sandstorm when you click Connect Provider. The key stays in Sandstorm.</p>
+              <label>Authentication
+                <select name="provider.authentication">
+                  <option value="bearer">API key (Bearer)</option>
+                  <option value="none">None (local Ollama)</option>
+                </select>
+              </label>
+              <p class="field-note">Save settings, then click Connect Provider. API keys stay in Sandstorm. For Ollama, use a server-reachable URL ending in /v1/ and select None.</p>
               <div id="openai-settings" hidden>
                 <div class="grid two">
                 <label>Organization ID (optional)
@@ -156,6 +162,7 @@
           <div class="status" id="network-status"></div>
           <div class="actions stacked-actions">
             <button id="connect-network" type="button">Connect Provider</button>
+            <button id="offer-conversation" type="button" class="secondary">Use this provider</button>
             <button id="disconnect-network" type="button" class="secondary">Disconnect</button>
           </div>
         </section>

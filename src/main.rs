@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE};
+#[cfg(test)]
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -31,14 +32,16 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use tower_http::services::ServeDir;
 use url::Url;
 
+mod conversation;
 mod pricing;
+capnp::generated_code!(pub mod conversation_capnp);
+capnp::generated_code!(pub mod gateway_capnp);
 
 const PORT: u16 = 8000;
 const DEFAULT_APP_ROOT: &str = "/opt/app";
 const DATA_DIR: &str = "/var/llm-proxy";
 const APP_STATE_PATH: &str = "/var/llm-proxy/app-state.json";
 const REQUEST_LOG_PATH: &str = "/var/llm-proxy/request-log.json";
-const DOWNSTREAM_CANONICAL_URL: &str = "https://sandstorm.io/llm-conversation-api/v1alpha1";
 #[derive(Clone)]
 struct AppContext {
     state: Arc<Mutex<PersistedState>>,
@@ -77,8 +80,18 @@ struct GatewaySettings {
     model_allowlist: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Authentication {
+    #[default]
+    Bearer,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProviderSettings {
+    #[serde(default)]
+    authentication: Authentication,
     base_url: String,
     default_model: String,
     #[serde(default)]
@@ -89,6 +102,8 @@ struct ProviderSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NetworkSettings {
+    #[serde(default)]
+    authentication: Authentication,
     #[serde(default)]
     managed_credentials: bool,
     #[serde(default)]
@@ -166,6 +181,7 @@ struct GatewaySettingsPatch {
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 struct ProviderSettingsPatch {
+    authentication: Option<Authentication>,
     base_url: Option<String>,
     default_model: Option<String>,
     organization: Option<String>,
@@ -187,6 +203,8 @@ struct TestChatSettingsPatch {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaimPayload {
+    base_url: String,
+    authentication: Authentication,
     request_token: String,
     save_label: String,
 }
@@ -207,6 +225,11 @@ struct BridgeClient {
 
 struct RpcGuard {
     _task: tokio::task::JoinHandle<()>,
+}
+impl Drop for RpcGuard {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
 }
 
 #[derive(Debug)]
@@ -245,12 +268,14 @@ impl Default for PersistedState {
                 model_allowlist: "gpt-4.1-mini".to_string(),
             },
             provider: ProviderSettings {
+                authentication: Authentication::Bearer,
                 base_url: "https://api.openai.com/v1/".to_string(),
                 default_model: "gpt-4.1-mini".to_string(),
                 organization: String::new(),
                 project: String::new(),
             },
             network: NetworkSettings {
+                authentication: Authentication::Bearer,
                 managed_credentials: true,
                 outbound_http: true,
                 saved_token: String::new(),
@@ -296,6 +321,7 @@ fn run() -> Result<(), String> {
             state: Arc::new(Mutex::new(state)),
         };
 
+        let offers = conversation::start_bridge(context.clone());
         let public_dir = app_root().join("public");
 
         let app = Router::new()
@@ -305,18 +331,8 @@ fn run() -> Result<(), String> {
             .route("/api/network/claim", post(api_network_claim))
             .route("/api/network/disconnect", post(api_network_disconnect))
             .route("/api/test-chat", post(api_test_chat))
-            .route(
-                "/conversation/.well-known/llm-conversation-api",
-                get(api_conversation_descriptor),
-            )
-            .route(
-                "/conversation//.well-known/llm-conversation-api",
-                get(api_conversation_descriptor),
-            )
-            .route("/conversation/v1/models", get(api_models))
-            .route("/conversation//v1/models", get(api_models))
-            .route("/conversation/v1/responses", post(api_responses))
-            .route("/conversation//v1/responses", post(api_responses))
+            .route("/api/conversation/offer", post(api_conversation_offer))
+            .layer(axum::Extension(offers))
             .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
             .layer(middleware::from_fn(log_http_request))
             .with_state(context);
@@ -340,8 +356,7 @@ fn app_root() -> PathBuf {
 async fn api_bootstrap(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
     let state = context.snapshot().await;
     Ok(Json(json!({
-        "downstreamCanonicalUrl": DOWNSTREAM_CANONICAL_URL,
-        "outboundSessionQuery": powerbox_query_for_outbound_session(&state.provider.base_url)
+        "outboundSessionQuery": powerbox_query_for_outbound_session(&state.provider.base_url, state.provider.authentication)
             .map_err(internal_error)?,
         "state": sanitize_state(&state),
     })))
@@ -422,6 +437,15 @@ async fn api_network_claim(
             format!("Configure a valid provider base URL before requesting managed API access: {message}"),
         )
     })?;
+    let authentication = payload.authentication;
+    if normalize_base_url(&payload.base_url).ok().as_ref() != Some(&provider_base_url)
+        || authentication != current.provider.authentication
+    {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "Provider settings changed; connect again",
+        ));
+    }
     let request_token = payload.request_token;
     let save_label_for_claim = save_label.clone();
 
@@ -432,16 +456,29 @@ async fn api_network_claim(
     .map_err(bad_gateway_error)?;
 
     let mut token_to_drop = None;
-    context
+    let result = context
         .update_state(|next| {
+            if normalize_base_url(&next.provider.base_url).ok().as_ref() != Some(&provider_base_url)
+                || next.provider.authentication != authentication
+            {
+                return Err(AppError::new(
+                    StatusCode::CONFLICT,
+                    "Provider settings changed; connect again",
+                ));
+            }
             token_to_drop = clear_saved_network(&mut next.network);
-            next.network.saved_token = saved_token;
+            next.network.authentication = authentication;
+            next.network.saved_token = saved_token.clone();
             next.network.connected_at = Utc::now().to_rfc3339();
             next.network.base_url = provider_base_url;
             next.network.save_label = save_label;
             Ok(())
         })
-        .await?;
+        .await;
+    if let Err(error) = result {
+        drop_saved_capability_best_effort(saved_token).await;
+        return Err(error);
+    }
 
     if let Some(token) = token_to_drop {
         drop_saved_capability_best_effort(token).await;
@@ -467,10 +504,11 @@ async fn api_network_disconnect(
     if let Some(token) = token_to_drop {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_bridge_task(move |bridge| async move {
-                drop_saved_capability(&bridge, &token).await
-            }),
-        ).await;
+            run_bridge_task(
+                move |bridge| async move { drop_saved_capability(&bridge, &token).await },
+            ),
+        )
+        .await;
         if !matches!(result, Ok(Ok(()))) {
             eprintln!("disconnected locally; saved capability cleanup failed");
             warning = Some("Disconnected locally. Sandstorm could not remove the saved token. Revoke the connection in its provider to invalidate provider access.");
@@ -482,183 +520,21 @@ async fn api_network_disconnect(
 async fn api_test_chat(
     State(context): State<AppContext>,
     Json(payload): Json<TestChatPayload>,
-) -> Result<Response<Body>, AppError> {
-    let state = context.snapshot().await;
-    let body = test_chat_request(payload, &state.provider.default_model);
-    proxy_provider_request(&state, "/responses", body).await
+) -> Result<Json<Value>, AppError> {
+    run_local_task(move || async move { conversation::test_chat(context, payload).await })
+        .await
+        .map(Json)
+        .map_err(bad_gateway_error)
 }
 
-fn test_chat_request(payload: TestChatPayload, default_model: &str) -> Value {
-    let model = payload
-        .model
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_model.to_string());
-    json!({
-        "model": model,
-        "input": payload.input,
-        "instructions": payload.instructions,
-        "store": false,
-        "stream": false,
-    })
-}
-
-async fn api_conversation_descriptor() -> Result<Json<Value>, AppError> {
-    Ok(Json(json!({
-        "canonical_url": DOWNSTREAM_CANONICAL_URL,
-        "api_style": "openai-compatible",
-        "preferred_api": "responses",
-        "endpoints": {
-            "models": "/conversation/v1/models",
-            "responses": "/conversation/v1/responses",
-        }
-    })))
-}
-
-async fn api_models(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
-    let state = context.snapshot().await;
-    let mut ids = allowed_models(&state);
-    if ids.is_empty() {
-        ids.push(state.provider.default_model.clone());
-    }
-
-    let provider = provider_label(&state.provider.base_url);
-    let data = ids
-        .into_iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "object": "model",
-                "created": 0,
-                "owned_by": provider.as_str(),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Ok(Json(json!({
-        "object": "list",
-        "data": data,
-    })))
-}
-
-async fn api_responses(
-    State(context): State<AppContext>,
-    Json(payload): Json<Value>,
-) -> Result<Response<Body>, AppError> {
-    let state = context.snapshot().await;
-    proxy_provider_request(&state, "/responses", payload).await
-}
-
-fn apply_default_model(payload: &mut Value, default_model: &str) -> Result<String, AppError> {
-    let object = payload.as_object_mut().ok_or_else(|| {
-        AppError::new(
-            StatusCode::BAD_REQUEST,
-            "Request body must be a JSON object.",
-        )
-    })?;
-    let model = match object.get("model") {
-        None | Some(Value::Null) => default_model,
-        Some(Value::String(model)) if model.trim().is_empty() => default_model,
-        Some(Value::String(model)) => model.as_str(),
-        Some(_) => {
-            return Err(AppError::new(
-                StatusCode::BAD_REQUEST,
-                "Model must be a string.",
-            ))
-        }
-    }
-    .to_string();
-    object.insert("model".to_string(), Value::String(model.clone()));
-    Ok(model)
-}
-
-async fn proxy_provider_request(
-    state: &PersistedState,
-    provider_path: &'static str,
-    mut payload: Value,
-) -> Result<Response<Body>, AppError> {
-    if state.network.saved_token.trim().is_empty() {
-        return Err(AppError::new(
-            StatusCode::PRECONDITION_FAILED,
-            "Connect the provider through Powerbox before invoking the gateway.",
-        ));
-    }
-    validate_stream_option(&payload)?;
-    let provider_base_url = normalize_base_url(&state.provider.base_url).map_err(|message| {
-        AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("Invalid provider base URL: {message}"),
-        )
-    })?;
-    let connected_base_url = normalize_base_url(&state.network.base_url).unwrap_or_default();
-    if connected_base_url != provider_base_url {
-        return Err(AppError::new(
-            StatusCode::PRECONDITION_FAILED,
-            "Reconnect managed API access after changing the provider base URL.",
-        ));
-    }
-    // Apply the fallback to the forwarded body, not just the request log.
-    let requested_model = apply_default_model(&mut payload, &state.provider.default_model)?;
-    let started = std::time::Instant::now();
-    let requested_tier = payload
-        .get("service_tier")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    if payload.get("stream").and_then(Value::as_bool) == Some(true) {
-        return proxy_streaming_request(
-            state.clone(),
-            provider_path,
-            payload,
-            requested_model,
-            requested_tier,
-            started,
-        )
-        .await;
-    }
-
-    let network_token = state.network.saved_token.clone();
-    let provider_headers = provider_request_headers(&state.provider).map_err(bad_gateway_error)?;
-    let response = run_bridge_task(move |bridge| async move {
-        let session = restore_saved_outbound_session(&bridge, &network_token).await?;
-        let request_body = serde_json::to_vec(&payload)
-            .map_err(|err| format!("failed to encode request body: {err}"))?;
-        send_provider_request(session, provider_path, request_body, provider_headers).await
-    })
-    .await
-    .map_err(bad_gateway_error)?;
-
-    let content_type = response
-        .headers
-        .get(CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-    let parsed = response_metadata(&response.body, content_type.to_str().unwrap_or(""));
-    record_provider_response(
-        state,
-        provider_path,
-        &requested_model,
-        requested_tier.as_deref(),
-        started,
-        response.status,
-        parsed,
-    )
-    .map_err(internal_error)?;
-
-    let mut outgoing = Response::builder().status(response.status);
-    outgoing = outgoing.header(CONTENT_TYPE, content_type);
-    for name in [CONTENT_ENCODING, CONTENT_LANGUAGE] {
-        if let Some(value) = response.headers.get(&name) {
-            outgoing = outgoing.header(name, value);
-        }
-    }
-    for name in API_RESPONSE_HEADERS {
-        for value in response.headers.get_all(*name) {
-            outgoing = outgoing.header(*name, value);
-        }
-    }
-    outgoing
-        .body(Body::from(response.body))
-        .map_err(|err| internal_error(format!("failed to build response: {err}")))
+async fn api_conversation_offer(
+    axum::Extension(sender): axum::Extension<conversation::OfferSender>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    conversation::offer(&sender, sandstorm_session_id(&headers)?)
+        .await
+        .map_err(bad_gateway_error)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 fn sanitize_state(state: &PersistedState) -> Value {
@@ -670,6 +546,7 @@ fn sanitize_state(state: &PersistedState) -> Value {
         "provider": {
             "baseUrl": state.provider.base_url,
             "defaultModel": state.provider.default_model,
+            "authentication": state.provider.authentication,
             "organization": state.provider.organization,
             "project": state.provider.project,
         },
@@ -708,6 +585,12 @@ fn apply_settings_payload(
     }
 
     if let Some(provider) = payload.provider {
+        if let Some(value) = provider.authentication {
+            if value != state.provider.authentication {
+                *token_to_drop = clear_saved_network(&mut state.network);
+                state.provider.authentication = value;
+            }
+        }
         if let Some(value) = provider.base_url {
             let normalized = normalize_base_url(&value).map_err(|message| {
                 AppError::new(
@@ -788,6 +671,8 @@ fn load_request_log() -> Result<Vec<RequestLogEntry>, String> {
 }
 
 fn append_request_log(entry: RequestLogEntry) -> Result<(), String> {
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().map_err(|_| "Request log lock poisoned")?;
     let mut logs = load_request_log()?;
     logs.insert(0, entry);
     if logs.len() > 500 {
@@ -799,81 +684,6 @@ fn append_request_log(entry: RequestLogEntry) -> Result<(), String> {
             .map_err(|err| format!("failed to encode request log: {err}"))?,
     )
     .map_err(|err| format!("failed to write request log {REQUEST_LOG_PATH}: {err}"))
-}
-
-fn provider_response_succeeded(status: StatusCode, payload: Option<&Value>) -> bool {
-    status.is_success()
-        && !payload.is_some_and(|value| {
-            value.get("error").is_some_and(|error| !error.is_null())
-                || matches!(
-                    value.get("status").and_then(Value::as_str),
-                    Some("failed" | "incomplete" | "cancelled")
-                )
-        })
-}
-
-// Responses streams repeat snapshots. Only the terminal event contains final usage;
-// count it once, without altering the bytes forwarded to downstream clients.
-fn response_metadata(body: &[u8], content_type: &str) -> Option<Value> {
-    if !content_type
-        .split(';')
-        .next()?
-        .trim()
-        .eq_ignore_ascii_case("text/event-stream")
-    {
-        return serde_json::from_slice(body).ok();
-    }
-    let text = std::str::from_utf8(body)
-        .ok()?
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let mut terminal = None;
-    for event in text.split("\n\n") {
-        let data = event
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("data:")
-                    .map(|value| value.strip_prefix(' ').unwrap_or(value))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        match value.get("type").and_then(Value::as_str) {
-            Some("response.completed" | "response.incomplete" | "response.failed") => {
-                terminal = value.get("response").filter(|v| v.is_object()).cloned();
-            }
-            Some("error") => {
-                terminal = Some(json!({"status": "failed", "error": value}));
-            }
-            _ => {}
-        }
-    }
-    // A truncated stream must not be logged as a successful zero-token request.
-    terminal.or_else(|| Some(json!({"status": "incomplete"})))
-}
-
-fn normalize_usage(payload: &Value) -> Usage {
-    let Some(usage) = payload.get("usage") else {
-        return Usage::default();
-    };
-    let (Some(prompt_tokens), Some(completion_tokens)) = (
-        usage.get("input_tokens").and_then(Value::as_u64),
-        usage.get("output_tokens").and_then(Value::as_u64),
-    ) else {
-        return Usage::default();
-    };
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
-    Usage {
-        reported: true,
-        prompt_tokens,
-        completion_tokens,
-        total_tokens,
-    }
 }
 
 fn provider_label(base_url: &str) -> String {
@@ -917,7 +727,10 @@ fn sandstorm_session_id(headers: &HeaderMap) -> Result<String, AppError> {
         })
 }
 
-fn powerbox_query_for_outbound_session(base_url: &str) -> Result<String, String> {
+fn powerbox_query_for_outbound_session(
+    base_url: &str,
+    authentication: Authentication,
+) -> Result<String, String> {
     let mut message = capnp::message::Builder::new_default();
     let mut descriptor = message.init_root::<powerbox_capnp::powerbox_descriptor::Builder<'_>>();
     let mut tags = descriptor.reborrow().init_tags(1);
@@ -935,7 +748,10 @@ fn powerbox_query_for_outbound_session(base_url: &str) -> Result<String, String>
         .reborrow()
         .init_authentication_methods(1)
         .get(0)
-        .set_kind(outbound::powerbox_tag::authentication_method::Kind::Bearer);
+        .set_kind(match authentication {
+            Authentication::Bearer => outbound::powerbox_tag::authentication_method::Kind::Bearer,
+            Authentication::None => outbound::powerbox_tag::authentication_method::Kind::None,
+        });
     let mut bytes = Vec::new();
     capnp::serialize_packed::write_message(&mut bytes, &message)
         .map_err(|err| format!("failed to encode powerbox query: {err}"))?;
@@ -1151,6 +967,7 @@ fn provider_request_headers(provider: &ProviderSettings) -> Result<Vec<(String, 
     .collect())
 }
 
+#[cfg(test)]
 async fn send_provider_request(
     session: outbound::Client,
     provider_path: &str,
@@ -1222,18 +1039,9 @@ fn decode_outbound_response(
     Ok(OutgoingResponse {
         status,
         headers,
+        #[cfg(test)]
         body: Vec::new(),
     })
-}
-
-fn validate_stream_option(payload: &Value) -> Result<(), AppError> {
-    match payload.get("stream") {
-        None | Some(Value::Bool(_)) => Ok(()),
-        Some(_) => Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "stream must be a boolean.",
-        )),
-    }
 }
 
 fn migrate_managed_credentials(state: &mut PersistedState) -> Option<String> {
@@ -1310,218 +1118,8 @@ async fn log_http_request(request: axum::extract::Request, next: Next) -> AxumRe
 struct OutgoingResponse {
     status: StatusCode,
     headers: HeaderMap,
+    #[cfg(test)]
     body: Vec<u8>,
-}
-
-#[cfg(test)]
-mod model_tests {
-    use super::*;
-
-    #[test]
-    fn json_and_sse_report_the_same_final_usage_once() {
-        let response = json!({"status": "completed", "model": "test-model", "usage": {
-            "input_tokens": 100, "output_tokens": 30, "total_tokens": 130,
-            "input_tokens_details": {"cached_tokens": 80},
-            "output_tokens_details": {"reasoning_tokens": 20}
-        }});
-        let event = json!({"type": "response.completed", "response": response});
-        let stream = format!(
-            ": keepalive\r\nevent: response.created\r\ndata: {{\"type\":\"response.created\",\"response\":{{\"usage\":null}}}}\r\n\r\n\
-             event: response.completed\r\ndata: {event}\r\n\r\ndata: [DONE]\r\n\r\n"
-        );
-        for parsed in [
-            response_metadata(&serde_json::to_vec(&response).unwrap(), "application/json"),
-            response_metadata(stream.as_bytes(), "text/event-stream; charset=utf-8"),
-        ] {
-            let parsed = parsed.unwrap();
-            assert_eq!(parsed, response);
-            let usage = normalize_usage(&parsed);
-            assert!(usage.reported);
-            assert_eq!(usage.prompt_tokens, 100);
-            assert_eq!(usage.completion_tokens, 30);
-            // Cached input and reasoning are subsets, not extra tokens to add.
-            assert_eq!(usage.total_tokens, 130);
-        }
-    }
-
-    #[test]
-    fn missing_usage_and_truncated_streams_are_not_zero_usage_successes() {
-        for payload in [json!({}), json!({"usage": null}), json!({"usage": {}})] {
-            assert!(!normalize_usage(&payload).reported);
-        }
-        let zero = normalize_usage(&json!({"usage": {"input_tokens": 0, "output_tokens": 0}}));
-        assert!(zero.reported);
-        assert_eq!(zero.total_tokens, 0);
-        for stream in [
-            "data: {\"type\":\"response.created\",\"response\":{}}\n\n",
-            "data: {broken\n\n",
-            "data: {\"type\":\"error\",\"message\":\"failed\"}\n\n",
-        ] {
-            let parsed = response_metadata(stream.as_bytes(), "text/event-stream");
-            assert!(!provider_response_succeeded(
-                StatusCode::OK,
-                parsed.as_ref()
-            ));
-            assert!(!normalize_usage(&parsed.unwrap()).reported);
-        }
-        for status in ["incomplete", "failed"] {
-            let event = json!({"type": format!("response.{status}"), "response": {
-                "status": status, "usage": {"input_tokens": 10, "output_tokens": 3}
-            }});
-            let parsed =
-                response_metadata(format!("data: {event}\n\n").as_bytes(), "text/event-stream")
-                    .unwrap();
-            assert!(!provider_response_succeeded(StatusCode::OK, Some(&parsed)));
-            assert_eq!(normalize_usage(&parsed).total_tokens, 13);
-        }
-    }
-
-    #[test]
-    fn totals_distinguish_verified_usage_from_old_logs() {
-        let old_entry = json!({
-            "id": "old", "timestamp": "", "provider": "openai", "model": "test",
-            "status": "success", "path": "/responses", "latency": 1,
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 50},
-            "cost": 0.0
-        });
-        let old: RequestLogEntry = serde_json::from_value(old_entry).unwrap();
-        assert!(!old.usage.reported);
-        let mut current = old.clone();
-        current.usage =
-            normalize_usage(&json!({"usage": {"input_tokens": 100, "output_tokens": 30}}));
-        current.cost_estimate = Some(pricing::estimate(
-            "https://api.openai.com/v1/",
-            "gpt-4.1-mini",
-            None,
-            Some(&json!({"usage": {"input_tokens": 100, "output_tokens": 30}})),
-        ));
-        // Old placeholder `cost: 0` values must not become real zero estimates.
-        assert!(old.cost_estimate.is_none());
-        let saved = serde_json::to_vec(&current).unwrap();
-        let current: RequestLogEntry = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(
-            current.cost_estimate.as_ref().unwrap().pricing_date,
-            "2026-09-30"
-        );
-        let totals = request_totals(&[old, current]);
-        assert_eq!(totals.requests, 2);
-        assert_eq!(totals.usage_missing, 1);
-        assert_eq!(totals.total_tokens, 130);
-        assert_eq!(totals.prompt_tokens, 100);
-        assert_eq!(totals.completion_tokens, 30);
-        assert_eq!(totals.cost_missing, 1);
-        assert!((totals.estimated_cost - 0.000088).abs() < 1e-12);
-    }
-
-    #[test]
-    fn test_chat_uses_stateless_responses_with_model_fallback() {
-        for model in [None, Some(""), Some("  "), Some("chosen-model")] {
-            let payload = TestChatPayload {
-                model: model.map(str::to_string),
-                input: "Hello".to_string(),
-                instructions: "Be concise".to_string(),
-            };
-            let body = test_chat_request(payload, "default-model");
-            assert_eq!(
-                body,
-                json!({
-                    "model": model.filter(|m| !m.trim().is_empty()).unwrap_or("default-model"),
-                    "input": "Hello", "instructions": "Be concise",
-                    "store": false, "stream": false,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn responses_items_and_options_survive_default_model_insertion() {
-        let mut payload = json!({
-            "input": [
-                {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque", "summary": []},
-                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "call_1", "output": "found"}
-            ],
-            "store": false, "stream": true,
-            "text": {"format": {"type": "json_object"}}
-        });
-        let original = payload.clone();
-        apply_default_model(&mut payload, "default-model").unwrap();
-        assert_eq!(
-            payload.as_object_mut().unwrap().remove("model"),
-            Some(json!("default-model"))
-        );
-        assert_eq!(payload, original);
-    }
-
-    #[test]
-    fn usage_maps_responses_tokens_to_request_log_fields() {
-        for usage in [
-            json!({"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}),
-            json!({"input_tokens": 12, "output_tokens": 8}),
-        ] {
-            let normalized = normalize_usage(&json!({"usage": usage}));
-            assert_eq!(normalized.prompt_tokens, 12);
-            assert_eq!(normalized.completion_tokens, 8);
-            assert_eq!(normalized.total_tokens, 20);
-        }
-        assert_eq!(normalize_usage(&json!({"usage": null})).total_tokens, 0);
-    }
-
-    #[test]
-    fn unsuccessful_generations_are_not_logged_as_successes() {
-        for status in ["failed", "incomplete", "cancelled"] {
-            assert!(!provider_response_succeeded(
-                StatusCode::OK,
-                Some(&json!({"status": status}))
-            ));
-        }
-        assert!(!provider_response_succeeded(
-            StatusCode::OK,
-            Some(&json!({"error": {"message": "failed"}}))
-        ));
-        assert!(!provider_response_succeeded(
-            StatusCode::TOO_MANY_REQUESTS,
-            None
-        ));
-        assert!(provider_response_succeeded(
-            StatusCode::OK,
-            Some(&json!({"status": "completed", "error": null}))
-        ));
-    }
-
-    #[test]
-    fn missing_null_and_blank_models_use_the_default_in_the_forwarded_body() {
-        for mut payload in [
-            json!({"input": "hello", "stream": true}),
-            json!({"model": null, "input": "hello", "stream": true}),
-            json!({"model": "  ", "input": "hello", "stream": true}),
-        ] {
-            let model = apply_default_model(&mut payload, "gpt-6-luna").unwrap();
-            assert_eq!(model, "gpt-6-luna");
-            let forwarded: Value =
-                serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
-            assert_eq!(forwarded["model"], "gpt-6-luna");
-            assert_eq!(forwarded["input"], "hello");
-            assert_eq!(forwarded["stream"], true);
-        }
-    }
-
-    #[test]
-    fn explicit_model_is_preserved() {
-        let mut payload = json!({"model": "chosen-model", "input": "hello"});
-        assert_eq!(
-            apply_default_model(&mut payload, "gpt-6-luna").unwrap(),
-            "chosen-model"
-        );
-        assert_eq!(payload, json!({"model": "chosen-model", "input": "hello"}));
-    }
-
-    #[test]
-    fn invalid_body_or_model_is_rejected() {
-        for mut payload in [json!([]), json!(null), json!({"model": 42})] {
-            assert!(apply_default_model(&mut payload, "gpt-6-luna").is_err());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1530,7 +1128,11 @@ mod managed_api_tests {
 
     #[test]
     fn powerbox_requests_bearer_outbound_session_at_the_normalized_base() {
-        let query = powerbox_query_for_outbound_session("https://api.openai.com/v1/").unwrap();
+        let query = powerbox_query_for_outbound_session(
+            "https://api.openai.com/v1/",
+            Authentication::Bearer,
+        )
+        .unwrap();
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(query)
             .unwrap();
@@ -1562,6 +1164,52 @@ mod managed_api_tests {
     }
 
     #[test]
+    fn unauthenticated_grant_and_authentication_changes() {
+        let query = powerbox_query_for_outbound_session(
+            "http://ollama.internal:11434/v1/",
+            Authentication::None,
+        )
+        .unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(query)
+            .unwrap();
+        let message =
+            capnp::serialize_packed::read_message(&mut bytes.as_slice(), Default::default())
+                .unwrap();
+        let descriptor = message
+            .get_root::<powerbox_capnp::powerbox_descriptor::Reader>()
+            .unwrap();
+        let hint = descriptor
+            .get_tags()
+            .unwrap()
+            .get(0)
+            .get_value()
+            .get_as::<outbound::powerbox_tag::Reader>()
+            .unwrap();
+        assert_eq!(
+            hint.get_base_url().unwrap(),
+            "http://ollama.internal:11434/v1"
+        );
+        let methods = hint.get_authentication_methods().unwrap();
+        assert_eq!(methods.len(), 1);
+        assert_eq!(
+            methods.get(0).get_kind().unwrap(),
+            outbound::powerbox_tag::authentication_method::Kind::None
+        );
+
+        let mut state = PersistedState::default();
+        state.network.saved_token = "old-bearer-grant".into();
+        let payload =
+            serde_json::from_value(json!({"provider":{"authentication":"none"}})).unwrap();
+        let mut dropped = None;
+        apply_settings_payload(&mut state, payload, &mut dropped).unwrap();
+        assert_eq!(dropped.as_deref(), Some("old-bearer-grant"));
+        assert!(state.network.saved_token.is_empty());
+        assert_eq!(state.provider.authentication, Authentication::None);
+        assert_eq!(sanitize_state(&state)["provider"]["authentication"], "none");
+    }
+
+    #[test]
     fn upgrade_removes_legacy_credentials_and_requires_a_new_grant() {
         let mut old = serde_json::to_value(PersistedState::default()).unwrap();
         old["provider"]["api_key"] = json!("legacy-secret");
@@ -1588,18 +1236,11 @@ mod managed_api_tests {
     }
 
     #[test]
-    fn legacy_secret_settings_and_invalid_stream_options_are_rejected() {
-        for field in ["apiKey"] {
-            let mut provider = serde_json::Map::new();
-            provider.insert(field.into(), json!("value"));
-            assert!(
-                serde_json::from_value::<SettingsPayload>(json!({"provider": provider})).is_err()
-            );
-        }
-        assert!(validate_stream_option(&json!({"stream": true})).is_ok());
-        assert!(validate_stream_option(&json!({"stream": "true"})).is_err());
-        assert!(validate_stream_option(&json!({"stream": false})).is_ok());
-        assert!(validate_stream_option(&json!({})).is_ok());
+    fn legacy_secret_settings_are_rejected() {
+        assert!(serde_json::from_value::<SettingsPayload>(json!({
+            "provider": {"apiKey": "value"}
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1675,102 +1316,13 @@ mod managed_api_tests {
     }
 }
 
-fn record_provider_response(
-    state: &PersistedState,
-    provider_path: &str,
-    requested_model: &str,
-    requested_tier: Option<&str>,
-    started: std::time::Instant,
-    status: StatusCode,
-    parsed: Option<Value>,
-) -> Result<(), String> {
-    let usage = parsed.as_ref().map(normalize_usage).unwrap_or_default();
-    let cost_estimate = Some(pricing::estimate(
-        &state.provider.base_url,
-        requested_model,
-        requested_tier,
-        parsed.as_ref(),
-    ));
-
-    let entry = RequestLogEntry {
-        id: format!(
-            "log-{}",
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ),
-        timestamp: Utc::now().to_rfc3339(),
-        provider: provider_label(&state.provider.base_url),
-        model: parsed
-            .as_ref()
-            .and_then(|value| value.get("model"))
-            .and_then(Value::as_str)
-            .unwrap_or(requested_model)
-            .to_string(),
-        status: if provider_response_succeeded(status, parsed.as_ref()) {
-            "success".to_string()
-        } else {
-            "error".to_string()
-        },
-        path: provider_path.to_string(),
-        latency: started.elapsed().as_millis() as u64,
-        usage,
-        cost_estimate,
-    };
-    append_request_log(entry)
-}
-
-// Bound both transport buffering and the event retained for accounting. The bytes sent to the
-// client are never rewritten or discarded; oversized metadata is simply left unpriced.
-#[derive(Default)]
-struct SseMetadata {
-    event: Vec<u8>,
-    oversized: bool,
-    newline: bool,
-    after_cr: bool,
-    terminal: Option<Value>,
-}
-impl SseMetadata {
-    fn push(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if byte == b'\n' && self.after_cr {
-                self.after_cr = false;
-                continue;
-            }
-            self.after_cr = byte == b'\r';
-            let byte = if self.after_cr { b'\n' } else { byte };
-            if !self.oversized {
-                self.event.push(byte);
-                if self.event.len() > 1024 * 1024 {
-                    self.event.clear();
-                    self.oversized = true;
-                }
-            }
-            if byte == b'\n' && self.newline {
-                if self.oversized {
-                    self.terminal = None;
-                } else if let Some(value) = response_metadata(&self.event, "text/event-stream") {
-                    if value.get("status").and_then(Value::as_str) != Some("incomplete")
-                        || value.get("usage").is_some()
-                        || value.get("id").is_some()
-                    {
-                        self.terminal = Some(value);
-                    }
-                }
-                self.event.clear();
-                self.oversized = false;
-            }
-            self.newline = byte == b'\n';
-        }
-    }
-}
-
 type BodySender = tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
 type HeaderSender = tokio::sync::oneshot::Sender<Result<OutgoingResponse, String>>;
-type StreamCompletion = tokio::sync::oneshot::Sender<Result<Option<Value>, String>>;
+type StreamCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
 
 struct ProviderBodyStream {
     body: BodySender,
     completed: std::cell::RefCell<Option<StreamCompletion>>,
-    metadata: std::cell::RefCell<SseMetadata>,
 }
 impl Drop for ProviderBodyStream {
     fn drop(&mut self) {
@@ -1791,7 +1343,6 @@ impl util_capnp::byte_stream::Server for ProviderBodyStream {
             ));
         }
         let bytes = params.get()?.get_data()?.to_vec();
-        self.metadata.borrow_mut().push(&bytes);
         self.body
             .send(Ok(bytes))
             .await
@@ -1803,13 +1354,7 @@ impl util_capnp::byte_stream::Server for ProviderBodyStream {
         _results: util_capnp::byte_stream::DoneResults,
     ) -> capnp::Result<()> {
         if let Some(completed) = self.completed.borrow_mut().take() {
-            let metadata = self
-                .metadata
-                .borrow_mut()
-                .terminal
-                .take()
-                .or_else(|| Some(json!({"status": "incomplete"})));
-            let _ = completed.send(Ok(metadata));
+            let _ = completed.send(Ok(()));
         }
         Ok(())
     }
@@ -1829,12 +1374,11 @@ async fn send_streaming_provider_request(
     provider_headers: Vec<(String, String)>,
     headers: &mut Option<HeaderSender>,
     sender: BodySender,
-) -> Result<(StatusCode, Option<Value>), String> {
+) -> Result<StatusCode, String> {
     let (completed, completion) = tokio::sync::oneshot::channel();
     let sink: util_capnp::byte_stream::Client = capnp_rpc::new_client(ProviderBodyStream {
         body: sender.clone(),
         completed: std::cell::RefCell::new(Some(completed)),
-        metadata: Default::default(),
     });
     let mut request = session.request_streaming_request();
     {
@@ -1902,79 +1446,11 @@ async fn send_streaming_provider_request(
         let result = completion
             .await
             .map_err(|_| "Response stream completion was lost")?;
-        Ok::<_, String>((status, result?))
+        result?;
+        Ok::<_, String>(status)
     };
     let ((), result) = futures_util::try_join!(upload, receive)?;
     Ok(result)
-}
-
-async fn proxy_streaming_request(
-    state: PersistedState,
-    provider_path: &'static str,
-    payload: Value,
-    requested_model: String,
-    requested_tier: Option<String>,
-    started: std::time::Instant,
-) -> Result<Response<Body>, AppError> {
-    let (header_tx, header_rx) = tokio::sync::oneshot::channel();
-    let provider_headers = provider_request_headers(&state.provider).map_err(bad_gateway_error)?;
-    let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        let token = state.network.saved_token.clone();
-        let error_sender = body_tx.clone();
-        let result = run_local_task(move || async move {
-            let mut headers = Some(header_tx);
-            let disconnected = body_tx.clone();
-            let headers_ref = &mut headers;
-            let result = tokio::select! {
-                result = with_bridge_client(|bridge| async move {
-                    let session = restore_saved_outbound_session(&bridge, &token).await?;
-                    let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
-                    send_streaming_provider_request(session, provider_path, body, provider_headers, headers_ref, body_tx).await
-                }) => result,
-                _ = disconnected.closed() => Err("Response consumer disconnected.".into()),
-            };
-            if let Err(error) = &result {
-                if let Some(headers) = headers.take() { let _ = headers.send(Err(error.clone())); }
-            }
-            result
-        }).await;
-        let (status, metadata) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = error_sender.send(Err(std::io::Error::other(error))).await;
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Some(json!({"status": "incomplete"})),
-                )
-            }
-        };
-        if let Err(error) = record_provider_response(
-            &state,
-            provider_path,
-            &requested_model,
-            requested_tier.as_deref(),
-            started,
-            status,
-            metadata,
-        ) {
-            eprintln!("failed to record streaming request: {error}");
-        }
-    });
-    let response = header_rx
-        .await
-        .map_err(|_| bad_gateway_error("Provider response task stopped".into()))?
-        .map_err(bad_gateway_error)?;
-    let stream = futures_util::stream::unfold(body_rx, |mut receiver| async move {
-        receiver.recv().await.map(|chunk| (chunk, receiver))
-    });
-    let mut outgoing = Response::builder().status(response.status);
-    for (name, value) in &response.headers {
-        outgoing = outgoing.header(name, value);
-    }
-    outgoing
-        .body(Body::from_stream(stream))
-        .map_err(|err| internal_error(format!("failed to build streaming response: {err}")))
 }
 
 #[cfg(test)]
@@ -2169,11 +1645,8 @@ mod streaming_tests {
                             assert!(second.ends_with(b"\n\n"));
                         }
                         let result = task.await.unwrap();
-                        if mode == "success" {
-                            let (_, metadata) = result.unwrap();
-                            assert_eq!(metadata.unwrap()["usage"]["input_tokens"], 2);
-                        } else if mode == "no-terminal" {
-                            assert_eq!(result.unwrap().1.unwrap()["status"], "incomplete");
+                        if mode == "success" || mode == "no-terminal" {
+                            assert_eq!(result.unwrap(), StatusCode::OK);
                         } else {
                             assert!(result.is_err());
                         }
@@ -2183,24 +1656,5 @@ mod streaming_tests {
                 }
             })
             .await;
-    }
-
-    #[test]
-    fn metadata_handles_split_utf8_crlf_and_bounds_oversized_events() {
-        let event = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"m\",\"usage\":{\"input_tokens\":7}}}\r\n\r\n";
-        for size in 1..event.len() {
-            let mut metadata = SseMetadata::default();
-            for chunk in event.chunks(size) {
-                metadata.push(chunk);
-            }
-            assert_eq!(metadata.terminal.unwrap()["usage"]["input_tokens"], 7);
-        }
-        let mut metadata = SseMetadata::default();
-        metadata.push(&vec![b'x'; 2 * 1024 * 1024]);
-        assert!(metadata.event.len() <= 1024 * 1024);
-        metadata.push(b"\n\n");
-        assert!(metadata.terminal.is_none());
-        metadata.push(event);
-        assert!(metadata.terminal.is_some());
     }
 }

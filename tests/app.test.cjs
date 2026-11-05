@@ -8,33 +8,21 @@ const source = fs.readFileSync(`${__dirname}/../public/app.js`, "utf8");
 const context = vm.createContext({});
 vm.runInContext(source.slice(0, source.lastIndexOf("main().catch")), context);
 
-const message = (...content) => ({ type: "message", content });
-const text = (value) => ({ type: "output_text", text: value });
+const text = (value) => ({ type: "text", text: value });
 
-test("reads all message text while ignoring reasoning and tool items", () => {
-  const result = context.summarizeResponse({ status: "completed", output: [
-    { type: "reasoning", summary: [] }, message(text("Hello"), text("world")),
-    { type: "function_call", name: "lookup" }, message(text("Again"))
+test("reads neutral content and preserves finish reasons", () => {
+  const result = context.summarizeResponse({ finishReason: "Complete", content: [
+    text("Hello"), { type: "toolCall", name: "lookup" }, text("world")
   ] });
-  assert.equal(result.text, "Hello\nworld\nAgain");
-  assert.equal(result.status, "Latest response received.");
-});
-
-test("shows refusals, partial output, and provider failures", () => {
-  const refusal = context.summarizeResponse({ status: "completed", output: [
-    message({ type: "refusal", refusal: "Cannot help." })
-  ] });
-  assert.equal(refusal.text, "Cannot help.");
-  assert.equal(refusal.status, "Response refused.");
-  const partial = context.summarizeResponse({ status: "incomplete",
-    incomplete_details: { reason: "max_output_tokens" }, output: [message(text("Partial"))] });
+  assert.equal(result.text, "Hello\nworld");
+  assert.equal(result.status, "Generation: Complete.");
+  const partial = context.summarizeResponse({ finishReason: "OutputLimit", content: [text("Partial")] });
   assert.equal(partial.text, "Partial");
-  assert.match(partial.status, /incomplete.*max_output_tokens/);
-  const failed = context.summarizeResponse({ status: "failed",
-    error: { message: "Try later", code: "server_error" } });
-  assert.equal(failed.text, "Try later (server_error)");
-  assert.equal(failed.status, "Response failed.");
-  assert.equal(context.summarizeResponse({ output: [] }).text, "No text returned.");
+  assert.match(partial.status, /OutputLimit/);
+  const failed = context.summarizeResponse({ finishReason: "Failed", error: "Try later" });
+  assert.equal(failed.text, "Try later");
+  const refusal = context.summarizeResponse({ finishReason: "Refusal", content: [{ type: "refusal", text: "Cannot help." }] });
+  assert.equal(refusal.text, "Cannot help.");
 });
 
 test("summary labels missing usage and exposes input/output counts", () => {
@@ -70,7 +58,7 @@ test("cost formatting preserves small charges and distinguishes unknown from zer
   }
 });
 
-test("test chat submits Responses input and displays output and usage", async () => {
+test("test chat submits input and displays output and usage", async () => {
   let submit;
   let request;
   const nodes = {
@@ -81,7 +69,7 @@ test("test chat submits Responses input and displays output and usage", async ()
   context.document = { querySelector: (selector) => nodes[selector] };
   context.fetchJson = async (url, options) => {
     request = { url, body: JSON.parse(options.body) };
-    return { status: "completed", output: [message(text("Hello"))], usage: { total_tokens: 20 } };
+    return { finishReason: "Complete", content: [text("Hello")], usage: { input: 12, output: 8 } };
   };
   context.refreshStats = context.refreshBootstrap = async () => {};
   context.wireChat();
@@ -92,13 +80,14 @@ test("test chat submits Responses input and displays output and usage", async ()
   assert.deepEqual(request.body, { instructions: "Be concise", input: "Hi" });
   assert.equal(nodes["#chat-output"].textContent, "Hello");
   assert.match(nodes["#chat-meta"].textContent, /20 Tokens/);
-  assert.equal(JSON.parse(nodes["#chat-raw-output"].textContent).status, "completed");
+  assert.equal(JSON.parse(nodes["#chat-raw-output"].textContent).finishReason, "Complete");
 });
 
 test("provider settings no longer collect credentials", () => {
   const values = {
     "provider.baseUrl": "https://api.openai.com/v1",
     "provider.defaultModel": "model",
+    "provider.authentication": "none",
     "gateway.modelAllowlist": "model",
     "testChat.systemPrompt": "Be concise"
   };
@@ -107,7 +96,7 @@ test("provider settings no longer collect credentials", () => {
     return { value: values[name] };
   } } };
   const result = JSON.parse(JSON.stringify(context.readForm(form)));
-  assert.deepEqual(result.provider, { baseUrl: "https://api.openai.com/v1", defaultModel: "model" });
+  assert.deepEqual(result.provider, { authentication: "none", baseUrl: "https://api.openai.com/v1", defaultModel: "model" });
   const html = fs.readFileSync(`${__dirname}/../public/index.html`, "utf8");
   assert.doesNotMatch(html, /name="provider\.apiKey"/);
 });

@@ -35,6 +35,7 @@ function fillForm(form, values, prefix = "") {
 function readForm(form) {
   return {
     provider: {
+      authentication: form.elements.namedItem("provider.authentication").value,
       baseUrl: form.elements.namedItem("provider.baseUrl").value,
       defaultModel: form.elements.namedItem("provider.defaultModel").value
     },
@@ -199,7 +200,7 @@ function renderBootstrap(data) {
     "#network-status",
     data.state.network.savedToken
       ? `Connected through Sandstorm to ${providerDisplayName(data.state.network.baseUrl)}.`
-      : `Not connected. Click Connect Provider to enter your credential in Sandstorm.`
+      : `Not connected. Click Connect Provider to authorize access in Sandstorm.`
   );
 }
 
@@ -221,6 +222,7 @@ async function refreshStats() {
 function wirePowerbox() {
   qs("#connect-network").addEventListener("click", () => {
     const rpcId = `pb-${Date.now()}`;
+    const provider = { ...state.bootstrap.state.provider };
 
     function listener(event) {
       if (!event.data || event.data.rpcId !== rpcId) {
@@ -246,12 +248,14 @@ function wirePowerbox() {
         },
         body: JSON.stringify({
           requestToken: event.data.token,
-          saveLabel: "OpenAI API access"
+          baseUrl: provider.baseUrl,
+          authentication: provider.authentication,
+          saveLabel: "Conversation provider access"
         })
       })
         .then(async () => {
           await refreshBootstrap();
-          setStatus("#network-status", "Provider connected. Sandstorm holds the credential.");
+          setStatus("#network-status", "Provider connected through Sandstorm.");
         })
         .catch((error) => {
           setStatus("#network-status", error.message, true);
@@ -265,7 +269,7 @@ function wirePowerbox() {
           rpcId,
           query: [state.bootstrap.outboundSessionQuery],
           saveLabel: {
-            defaultText: "OpenAI API access"
+            defaultText: "Conversation provider access"
           }
         }
       },
@@ -313,29 +317,11 @@ function wireSettings() {
 }
 
 function summarizeResponse(result) {
-  const parts = (result.output || [])
-    .filter((item) => item.type === "message")
-    .flatMap((item) => item.content || []);
-  const text = parts
-    .map((part) => part.type === "output_text" ? part.text : part.type === "refusal" ? part.refusal : "")
-    .filter(Boolean)
-    .join("\n");
-  if (result.error || result.status === "failed") {
-    return { status: "Response failed.", text: extractErrorMessage(result) };
-  }
-  if (result.status === "incomplete") {
-    return {
-      status: `Response incomplete (${result.incomplete_details?.reason || "unknown reason"}).`,
-      text: text || "No text returned."
-    };
-  }
-  if (result.status && result.status !== "completed") {
-    return { status: `Response status: ${result.status}.`, text: text || "No text returned." };
-  }
-  return {
-    status: parts.some((part) => part.type === "refusal") ? "Response refused." : "Latest response received.",
-    text: text || "No text returned."
-  };
+  const text = (result.content || [])
+    .filter((part) => part.type === "text" || part.type === "refusal")
+    .map((part) => part.text).join("\n");
+  const reason = result.finishReason || "Unknown";
+  return { status: `Generation: ${reason}.`, text: result.error || text || "No text returned." };
 }
 
 function wireChat() {
@@ -357,7 +343,7 @@ function wireChat() {
           input: message
         })
       });
-      const usage = result?.usage?.total_tokens != null ? `${formatInt(result.usage.total_tokens)} Tokens` : "No usage reported";
+      const usage = result?.usage?.input != null && result?.usage?.output != null ? `${formatInt(result.usage.input + result.usage.output)} Tokens` : "No usage reported";
       const summary = summarizeResponse(result);
       qs("#chat-meta").textContent = `${summary.status} ${usage}.`;
       qs("#chat-output").textContent = summary.text;
@@ -391,6 +377,11 @@ async function main() {
   await refreshBootstrap();
   await refreshStats();
   wirePowerbox();
+  qs("#offer-conversation").addEventListener("click", async () => {
+    try {
+      await fetchJson("/api/conversation/offer", { method: "POST" });
+    } catch (error) { setStatus("#network-status", error.message, true); }
+  });
   wireSettings();
   wireChat();
   wireProviderButtons();

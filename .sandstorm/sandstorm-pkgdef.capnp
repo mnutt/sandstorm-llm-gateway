@@ -1,5 +1,8 @@
 @0xcaf15a3026c712ee;
 
+using Conversation = import "../schema/conversation.capnp";
+const conversationProfile :Conversation.Profile = (text = true, images = true, tools = true, streaming = true);
+
 using Spk = import "/sandstorm/package.capnp";
 # This imports:
 #   $SANDSTORM_HOME/latest/usr/include/sandstorm/package.capnp
@@ -17,7 +20,7 @@ const pkgdef :Spk.PackageDefinition = (
     # This manifest is included in your app package to tell Sandstorm
     # about your app.
 
-    appTitle = (defaultText = "OpenAI Gateway"),
+    appTitle = (defaultText = "Conversation Gateway"),
 
     appVersion = 0,  # Increment this for every release.
 
@@ -114,7 +117,7 @@ const pkgdef :Spk.PackageDefinition = (
       # in an app store. Note that the Markdown is not permitted to contain HTML nor image tags (but
       # you can include a list of screenshots separately).
 
-      shortDescription = (defaultText = "OpenAI API gateway"),
+      shortDescription = (defaultText = "Conversation gateway"),
       # A very short (one-to-three words) description of what the app does. For example,
       # "Document editor", or "Notetaking", or "Email client". This will be displayed under the app
       # title in the grid view in the app market.
@@ -165,7 +168,9 @@ const pkgdef :Spk.PackageDefinition = (
 
   bridgeConfig = (
     saveIdentityCaps = true,
+    expectAppHooks = true,
     viewInfo = (
+      matchRequests = [(tags = [(id = 0xbd5a94357d46e6aa, value = .conversationProfile)])],
       permissions = [
         (
           name = "configure",
@@ -175,7 +180,7 @@ const pkgdef :Spk.PackageDefinition = (
         (
           name = "invoke",
           title = (defaultText = "invoke"),
-          description = (defaultText = "Can use the exported OpenAI conversation API."),
+          description = (defaultText = "Can use the exported conversation capability."),
         ),
       ],
       roles = [
@@ -193,19 +198,7 @@ const pkgdef :Spk.PackageDefinition = (
         ),
       ],
     ),
-    powerboxApis = [
-      (
-        name = "llm-conversation-api",
-        displayInfo = (
-          title = (defaultText = "OpenAI Gateway API"),
-        ),
-        path = "/conversation",
-        tag = (
-          canonicalUrl = "https://sandstorm.io/llm-conversation-api/v1alpha1"
-        ),
-        permissions = [false, true],
-      ),
-    ],
+
   ),
 );
 
