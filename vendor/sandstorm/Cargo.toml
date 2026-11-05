@@ -1,0 +1,16 @@
+[package]
+name = "sandstorm"
+version = "0.25.0"
+authors = ["David Renshaw <dwrenshaw@gmail.com>"]
+license = "MIT"
+description = "Sandstorm Cap'n Proto interfaces"
+repository = "https://github.com/dwrensha/sandstorm-rust"
+keywords = ["sandstorm"]
+build = "build.rs"
+edition = "2021"
+
+[dependencies]
+capnp = "0.25"
+
+[build-dependencies]
+capnpc = "0.25"

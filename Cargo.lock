@@ -548,7 +548,6 @@ dependencies = [
  "base64",
  "capnp",
  "capnp-rpc",
- "capnpc",
  "chrono",
  "futures-util",
  "sandstorm",
@@ -674,8 +673,6 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "sandstorm"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87101ae781d19f89383ed287bda8ec3611e083a6c288b8a07547e7a5c041517a"
 dependencies = [
  "capnp",
  "capnpc",

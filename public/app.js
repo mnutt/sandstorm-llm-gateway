@@ -36,9 +36,6 @@ function readForm(form) {
   return {
     provider: {
       baseUrl: form.elements.namedItem("provider.baseUrl").value,
-      apiKey: form.elements.namedItem("provider.apiKey").value,
-      organization: form.elements.namedItem("provider.organization").value,
-      project: form.elements.namedItem("provider.project").value,
       defaultModel: form.elements.namedItem("provider.defaultModel").value
     },
     gateway: {
@@ -90,7 +87,9 @@ function formatInt(value) {
 }
 
 function formatCost(value) {
-  return `$${Number(value || 0).toFixed(2)}`;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "Unavailable";
+  if (value > 0 && value < 0.000001) return "<$0.000001";
+  return `$${value.toFixed(value > 0 && value < 0.01 ? 6 : 4)}`;
 }
 
 function providerDisplayName(baseUrl) {
@@ -131,9 +130,16 @@ function renderSummary(stats) {
   const errorRate = requests ? ((errors / requests) * 100).toFixed(1) : "0.0";
 
   qs("#summary-requests").textContent = formatInt(requests);
-  qs("#summary-tokens").textContent = formatInt(totalTokens);
-  qs("#summary-cost").textContent = formatCost(totals.totalCost || 0);
+  const missing = Number(totals.usageMissing || 0);
+  qs("#summary-tokens").textContent = requests > 0 && missing === requests ? "Unavailable" : formatInt(totalTokens);
+  qs("#summary-token-detail").textContent = `${formatInt(totals.promptTokens)} input · ${formatInt(totals.completionTokens)} output${missing ? ` · ${formatInt(missing)} requests with unverified or missing usage` : ""}`;
   qs("#summary-errors").textContent = `${errorRate}%`;
+  const costMissing = Number(totals.costMissing || 0);
+  qs("#summary-cost").textContent = requests > 0 && costMissing === requests
+    ? "Unavailable" : formatCost(totals.estimatedCost ?? 0);
+  qs("#summary-cost-detail").textContent = costMissing
+    ? `Partial estimate · ${formatInt(costMissing)} of ${formatInt(requests)} requests unpriced`
+    : "Estimated USD · Last 500 logged requests";
 }
 
 function renderStats(stats) {
@@ -147,7 +153,8 @@ function renderStats(stats) {
           <td>${new Date(entry.timestamp).toLocaleTimeString()}</td>
           <td>${entry.provider || ""}</td>
           <td>${entry.model || ""}</td>
-          <td>${formatInt(entry.usage?.total_tokens || 0)}</td>
+          <td>${entry.usage?.reported ? `${formatInt(entry.usage.total_tokens)} (${formatInt(entry.usage.prompt_tokens)} in / ${formatInt(entry.usage.completion_tokens)} out)` : "Unavailable"}</td>
+          <td>${formatCost(entry.cost_estimate?.usd)}</td>
           <td>${entry.latency || 0}</td>
           <td>${entry.status === "success" ? "200" : entry.status || "error"}</td>
         </tr>
@@ -164,13 +171,13 @@ function updateProviderSummary(data) {
   const providerName = providerDisplayName(data.state.provider.baseUrl);
   const totals = state.stats?.totals || {};
   const modelCount = data.state.provider.defaultModel ? 1 : 0;
-  const configured = Boolean(data.state.provider.apiKeyConfigured);
+  const configured = Boolean(data.state.network.savedToken);
 
   qs("#provider-name").textContent = providerName;
   qs("#chat-provider").value = providerName;
   qs("#provider-status").textContent = configured ? "Configured" : "Needs Config";
   qs("#provider-status").dataset.state = configured ? "active" : "idle";
-  qs("#provider-meta").textContent = `${modelCount} model${modelCount === 1 ? "" : "s"} · ${formatInt(totals.totalTokens || 0)} tokens`;
+  qs("#provider-meta").textContent = `${modelCount} model${modelCount === 1 ? "" : "s"} · ${formatInt(totals.totalTokens || 0)} reported tokens`;
   qs("#test-chat-section").hidden = !configured;
   qs("#recent-requests-section").hidden = !configured;
   qs("#connect-network").hidden = Boolean(data.state.network.savedToken);
@@ -186,16 +193,13 @@ function updateProviderSummary(data) {
 function renderBootstrap(data) {
   state.bootstrap = data;
   fillForm(qs("#settings-form"), data.state);
-  qs("#settings-form").elements.namedItem("provider.apiKey").value = "";
-  qs("#api-key-status").textContent = data.state.provider.apiKeyConfigured
-    ? "API Key Stored. Leave blank to keep the current key."
-    : "No API Key Stored Yet.";
+  qs("#openai-settings").hidden = data.state.provider.baseUrl.trim().replace(/\/+$/, "") !== "https://api.openai.com/v1";
   updateProviderSummary(data);
   setStatus(
     "#network-status",
     data.state.network.savedToken
-      ? `Connected to outbound HTTP for ${providerDisplayName(data.state.network.baseUrl)}.`
-      : `Not connected. Exported downstream canonical URL: ${data.downstreamCanonicalUrl}`
+      ? `Connected through Sandstorm to ${providerDisplayName(data.state.network.baseUrl)}.`
+      : `Not connected. Click Connect Provider to enter your credential in Sandstorm.`
   );
 }
 
@@ -208,8 +212,9 @@ async function refreshStats() {
   try {
     const stats = await fetchJson("/api/stats");
     renderStats(stats);
+    qs("#stats-status").textContent = `Last updated ${new Date().toLocaleTimeString()}. Totals cover the last 500 logged requests.`;
   } catch (error) {
-    qs("#stats-table").innerHTML = "";
+    qs("#stats-status").textContent = "Could not refresh usage. Displayed values may be out of date.";
   }
 }
 
@@ -241,12 +246,12 @@ function wirePowerbox() {
         },
         body: JSON.stringify({
           requestToken: event.data.token,
-          saveLabel: "outbound HTTP access for llm provider"
+          saveLabel: "OpenAI API access"
         })
       })
         .then(async () => {
           await refreshBootstrap();
-          setStatus("#network-status", "Outbound HTTP capability connected.");
+          setStatus("#network-status", "Provider connected. Sandstorm holds the credential.");
         })
         .catch((error) => {
           setStatus("#network-status", error.message, true);
@@ -258,9 +263,9 @@ function wirePowerbox() {
       {
         powerboxRequest: {
           rpcId,
-          query: [state.bootstrap.outboundHttpQuery],
+          query: [state.bootstrap.outboundSessionQuery],
           saveLabel: {
-            defaultText: "outbound HTTP access for llm provider"
+            defaultText: "OpenAI API access"
           }
         }
       },
@@ -269,14 +274,20 @@ function wirePowerbox() {
   });
 
   qs("#disconnect-network").addEventListener("click", async () => {
-    await fetchJson("/api/network/disconnect", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json"
-      }
-    });
-    await refreshBootstrap();
-    setStatus("#network-status", "Disconnected.");
+    const button = qs("#disconnect-network");
+    button.disabled = true;
+    try {
+      const result = await fetchJson("/api/network/disconnect", {
+        method: "POST",
+        headers: { "content-type": "application/json" }
+      });
+      await refreshBootstrap();
+      setStatus("#network-status", result.warning || "Disconnected.");
+    } catch (error) {
+      setStatus("#network-status", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
   });
 }
 
@@ -291,12 +302,7 @@ function wireSettings() {
         },
         body: JSON.stringify(readForm(qs("#settings-form")))
       });
-      setStatus(
-        "#save-status",
-        qs("#settings-form").elements.namedItem("provider.apiKey").value
-          ? "Saved Provider Settings. API Key updated."
-          : "Saved Provider Settings."
-      );
+      setStatus("#save-status", "Saved Provider Settings.");
       setProviderEditorOpen(false);
       await refreshBootstrap();
       await refreshStats();
@@ -304,6 +310,32 @@ function wireSettings() {
       setStatus("#save-status", error.message, true);
     }
   });
+}
+
+function summarizeResponse(result) {
+  const parts = (result.output || [])
+    .filter((item) => item.type === "message")
+    .flatMap((item) => item.content || []);
+  const text = parts
+    .map((part) => part.type === "output_text" ? part.text : part.type === "refusal" ? part.refusal : "")
+    .filter(Boolean)
+    .join("\n");
+  if (result.error || result.status === "failed") {
+    return { status: "Response failed.", text: extractErrorMessage(result) };
+  }
+  if (result.status === "incomplete") {
+    return {
+      status: `Response incomplete (${result.incomplete_details?.reason || "unknown reason"}).`,
+      text: text || "No text returned."
+    };
+  }
+  if (result.status && result.status !== "completed") {
+    return { status: `Response status: ${result.status}.`, text: text || "No text returned." };
+  }
+  return {
+    status: parts.some((part) => part.type === "refusal") ? "Response refused." : "Latest response received.",
+    text: text || "No text returned."
+  };
 }
 
 function wireChat() {
@@ -321,20 +353,21 @@ function wireChat() {
         },
         body: JSON.stringify({
           model: model || undefined,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: message }
-          ]
+          instructions: systemPrompt,
+          input: message
         })
       });
-      const usage = result?.usage?.total_tokens ? `${formatInt(result.usage.total_tokens)} Tokens` : "No usage reported";
-      qs("#chat-meta").textContent = `Latest response received. ${usage}.`;
-      qs("#chat-output").textContent = JSON.stringify(result, null, 2);
+      const usage = result?.usage?.total_tokens != null ? `${formatInt(result.usage.total_tokens)} Tokens` : "No usage reported";
+      const summary = summarizeResponse(result);
+      qs("#chat-meta").textContent = `${summary.status} ${usage}.`;
+      qs("#chat-output").textContent = summary.text;
+      qs("#chat-raw-output").textContent = JSON.stringify(result, null, 2);
       await refreshStats();
       await refreshBootstrap();
     } catch (error) {
       qs("#chat-meta").textContent = "Latest response failed.";
       qs("#chat-output").textContent = error.message;
+      qs("#chat-raw-output").textContent = "";
     }
   });
 }
@@ -361,6 +394,10 @@ async function main() {
   wireSettings();
   wireChat();
   wireProviderButtons();
+  // Also pick up requests from downstream clients while this page is open.
+  setInterval(() => {
+    if (!document.hidden) refreshStats();
+  }, 10000);
 }
 
 main().catch((error) => {

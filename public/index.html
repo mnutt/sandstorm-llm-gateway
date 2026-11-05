@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>LLM Proxy Gateway</title>
+    <title>OpenAI Gateway</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="desktop-bar">
-      <div class="desktop-badge">LLM Proxy Gateway</div>
+      <div class="desktop-badge">OpenAI Gateway</div>
     </div>
 
     <main class="shell app-layout">
@@ -17,17 +17,17 @@
           <article class="summary-card">
             <span class="summary-label">Requests</span>
             <strong id="summary-requests">0</strong>
-            <span class="summary-note">Tracked Total</span>
+            <span class="summary-note">Last 500 logged requests</span>
           </article>
           <article class="summary-card">
             <span class="summary-label">Tokens</span>
             <strong id="summary-tokens">0</strong>
-            <span class="summary-note">Tracked Total</span>
+            <span class="summary-note" id="summary-token-detail">Last 500 logged requests</span>
           </article>
           <article class="summary-card">
-            <span class="summary-label">Cost Estimate</span>
-            <strong id="summary-cost">$0.00</strong>
-            <span class="summary-note">From Provider Usage</span>
+            <span class="summary-label">Estimated Cost</span>
+            <strong id="summary-cost">Unavailable</strong>
+            <span class="summary-note" id="summary-cost-detail">Estimated USD · Last 500 logged requests</span>
           </article>
           <article class="summary-card">
             <span class="summary-label">Errors</span>
@@ -65,22 +65,18 @@
                   <input type="text" name="provider.defaultModel" />
                 </label>
               </div>
-              <div class="grid two">
-                <label>
-                  API Key
-                  <input type="password" name="provider.apiKey" autocomplete="off" placeholder="sk-..." />
-                  <span class="field-note" id="api-key-status"></span>
+              <p class="field-note">Enter your API key in Sandstorm when you click Connect Provider. The key stays in Sandstorm.</p>
+              <div id="openai-settings" hidden>
+                <div class="grid two">
+                <label>Organization ID (optional)
+                  <input type="text" name="provider.organization" maxlength="256" />
                 </label>
-                <label>
-                  Organization Header
-                  <input type="text" name="provider.organization" />
+                <label>Project ID (optional)
+                  <input type="text" name="provider.project" maxlength="256" />
                 </label>
+                </div>
               </div>
               <div class="grid two">
-                <label>
-                  Project Header
-                  <input type="text" name="provider.project" />
-                </label>
                 <label>
                   Model Allowlist
                   <input type="text" name="gateway.modelAllowlist" />
@@ -122,12 +118,17 @@
           </form>
           <div class="test-meta" id="chat-meta">Response, latency, and token usage will appear below.</div>
           <pre id="chat-output" class="output"></pre>
+          <details>
+            <summary>Raw response</summary>
+            <pre id="chat-raw-output" class="output"></pre>
+          </details>
         </section>
 
         <section class="panel" id="recent-requests-section">
           <div class="window-bar">
             <h2>Recent Requests</h2>
           </div>
+          <p id="stats-status" class="test-meta">Loading usage…</p>
           <div class="table-wrap">
             <table>
               <thead>
@@ -136,6 +137,7 @@
                   <th>Provider</th>
                   <th>Model</th>
                   <th>Tokens</th>
+                  <th>Est. USD</th>
                   <th>ms</th>
                   <th>Status</th>
                 </tr>
@@ -149,7 +151,7 @@
       <aside class="sidebar-column">
         <section class="panel sidebar-panel">
           <div class="window-bar">
-            <h2>Outbound HTTP</h2>
+            <h2>Provider Connection</h2>
           </div>
           <div class="status" id="network-status"></div>
           <div class="actions stacked-actions">

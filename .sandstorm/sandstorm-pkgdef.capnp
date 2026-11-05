@@ -17,7 +17,7 @@ const pkgdef :Spk.PackageDefinition = (
     # This manifest is included in your app package to tell Sandstorm
     # about your app.
 
-    appTitle = (defaultText = "LLM Conversation Gateway"),
+    appTitle = (defaultText = "OpenAI Gateway"),
 
     appVersion = 0,  # Increment this for every release.
 
@@ -27,7 +27,7 @@ const pkgdef :Spk.PackageDefinition = (
 
     actions = [
       # Define your "new document" handlers here.
-      ( nounPhrase = (defaultText = "gateway"),
+      ( nounPhrase = (defaultText = "provider"),
         command = .myCommand
         # The command to run when starting for the first time. (".myCommand"
         # is just a constant defined at the bottom of the file.)
@@ -114,7 +114,7 @@ const pkgdef :Spk.PackageDefinition = (
       # in an app store. Note that the Markdown is not permitted to contain HTML nor image tags (but
       # you can include a list of screenshots separately).
 
-      shortDescription = (defaultText = "LLM gateway"),
+      shortDescription = (defaultText = "OpenAI API gateway"),
       # A very short (one-to-three words) description of what the app does. For example,
       # "Document editor", or "Notetaking", or "Email client". This will be displayed under the app
       # title in the grid view in the app market.
@@ -175,7 +175,7 @@ const pkgdef :Spk.PackageDefinition = (
         (
           name = "invoke",
           title = (defaultText = "invoke"),
-          description = (defaultText = "Can use the exported llm conversation API."),
+          description = (defaultText = "Can use the exported OpenAI conversation API."),
         ),
       ],
       roles = [
@@ -197,7 +197,7 @@ const pkgdef :Spk.PackageDefinition = (
       (
         name = "llm-conversation-api",
         displayInfo = (
-          title = (defaultText = "LLM Conversation API"),
+          title = (defaultText = "OpenAI Gateway API"),
         ),
         path = "/conversation",
         tag = (
