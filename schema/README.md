@@ -143,6 +143,40 @@ continuations, fragmented UTF-8/SSE and malformed/truncated output. The browser
 checks run with `node --test tests/app.test.cjs`. These are local tests, not live
 provider or full Sandstorm UI integration tests.
 
+### Opt-in live Ollama check
+
+`conversation::tests::live_ollama_through_sandstorm` is ignored by default. Build
+it with `cargo test --no-run` in the development VM, then run the resulting test
+executable **inside a configured development grain**:
+
+```sh
+/var/live-ollama-test live_ollama_through_sandstorm --ignored --nocapture
+```
+
+Use `spktool enter-grain` (or the equivalent namespace entry), and copy the guest
+built test executable into the grain's `/var` first. The test requires the real
+`/tmp/sandstorm-api` socket and the grain's saved provider configuration. Connect
+a no-auth Ollama grant through the UI and choose a tool-capable model. The test
+uses that grant, generates text, calls `get_weather`, supplies a synthetic weather
+result, replays history, and cancels a generation after a native delta arrives.
+It verifies the gateway's cancellation result, not provider compute reclamation.
+It makes real model requests and adds entries to the grain's request log.
+
+Validated with Ollama 0.40.14 and `qwen3:0.6b` through Sandstorm's Outgoing HTTP
+driver. Text streaming, tool-result replay, and cancellation passed. Loopback was
+temporarily permitted in this dedicated test server's IP blacklist and the
+original restriction was restored afterward. The test does not validate a
+separate consumer grain's Powerbox save/restore path.
+
+This run exposed two transport requirements now covered by automated tests:
+ignore exceptions from the optional `ByteStream.expectSize()` hint, and close the
+response channel on `done()` even if the peer retains the stream capability.
+
+Development VM notes: this machine required switching its Lima instance to 9p
+mounts after repeated KVM failures with VirtioFS. The custom Sandstorm build uses
+a low version number, so set `UPDATE_CHANNEL=none` in that development server's
+configuration to prevent an automatic replacement by an incompatible public build.
+
 * [OpenAI streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)
 * [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
 * [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create)

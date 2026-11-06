@@ -1321,7 +1321,7 @@ type HeaderSender = tokio::sync::oneshot::Sender<Result<OutgoingResponse, String
 type StreamCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
 
 struct ProviderBodyStream {
-    body: BodySender,
+    body: std::cell::RefCell<Option<BodySender>>,
     completed: std::cell::RefCell<Option<StreamCompletion>>,
 }
 impl Drop for ProviderBodyStream {
@@ -1343,7 +1343,13 @@ impl util_capnp::byte_stream::Server for ProviderBodyStream {
             ));
         }
         let bytes = params.get()?.get_data()?.to_vec();
-        self.body
+        let sender = self
+            .body
+            .borrow()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| capnp::Error::failed("Write after stream completion.".into()))?;
+        sender
             .send(Ok(bytes))
             .await
             .map_err(|_| capnp::Error::disconnected("Response consumer disconnected.".into()))
@@ -1353,6 +1359,7 @@ impl util_capnp::byte_stream::Server for ProviderBodyStream {
         _params: util_capnp::byte_stream::DoneParams,
         _results: util_capnp::byte_stream::DoneResults,
     ) -> capnp::Result<()> {
+        self.body.borrow_mut().take();
         if let Some(completed) = self.completed.borrow_mut().take() {
             let _ = completed.send(Ok(()));
         }
@@ -1377,7 +1384,7 @@ async fn send_streaming_provider_request(
 ) -> Result<StatusCode, String> {
     let (completed, completion) = tokio::sync::oneshot::channel();
     let sink: util_capnp::byte_stream::Client = capnp_rpc::new_client(ProviderBodyStream {
-        body: sender.clone(),
+        body: std::cell::RefCell::new(Some(sender)),
         completed: std::cell::RefCell::new(Some(completed)),
     });
     let mut request = session.request_streaming_request();
@@ -1413,7 +1420,9 @@ async fn send_streaming_provider_request(
     let upload_stream: util_capnp::byte_stream::Client = stream.clone().cast_to();
     let mut size = upload_stream.expect_size_request();
     size.get().set_size(body.len() as u64);
-    size.send().promise.await.map_err(|err| err.to_string())?;
+    // ByteStream.expectSize is an optional hint; its contract requires callers
+    // to ignore exceptions, including implementations without this method.
+    let _ = size.send().promise.await;
     let upload = async {
         for chunk in body.chunks(1024 * 1024) {
             let mut write = upload_stream.write_request();
@@ -1459,6 +1468,29 @@ mod streaming_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn done_closes_body_even_when_peer_retains_capability() {
+        let (body, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let sink: util_capnp::byte_stream::Client = capnp_rpc::new_client(ProviderBodyStream {
+            body: RefCell::new(Some(body)),
+            completed: RefCell::new(Some(completed)),
+        });
+        let mut write = sink.write_request();
+        write.get().set_data(b"final chunk");
+        write.send().promise.await.unwrap();
+        sink.done_request().send().promise.await.unwrap();
+        completion.await.unwrap().unwrap();
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), b"final chunk");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(sink.write_request().send().promise.await.is_err());
+    }
+
     struct Lifetime {
         mode: &'static str,
         task: RefCell<Option<tokio::task::JoinHandle<()>>>,
@@ -1471,7 +1503,7 @@ mod streaming_tests {
             _results: util_capnp::byte_stream::ExpectSizeResults,
         ) -> capnp::Result<()> {
             assert_eq!(params.get()?.get_size(), 2);
-            Ok(())
+            Err(capnp::Error::unimplemented("optional size hint".into()))
         }
         async fn write(
             self: capnp::capability::Rc<Self>,

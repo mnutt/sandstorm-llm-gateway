@@ -640,3 +640,145 @@ fn ollama_responses_tool_round_trip() {
     assert_eq!(body["store"], false);
     assert!(body.get("previous_response_id").is_none());
 }
+
+/// Run inside a configured development grain, where /tmp/sandstorm-api and
+/// /var/llm-proxy/app-state.json refer to the real bridge and saved grant.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a development grain connected to a local Ollama model"]
+async fn live_ollama_through_sandstorm() {
+    tokio::task::LocalSet::new()
+        .run_until(live_ollama_checks())
+        .await;
+}
+
+async fn live_ollama_checks() {
+    let state = crate::load_state().expect("run inside a configured grain");
+    assert_eq!(state.provider.authentication, crate::Authentication::None);
+    let mut request = request();
+    request.model = state.provider.default_model.clone();
+    request.max_tokens = 512;
+    request.instructions = "Be concise. /no_think".into();
+    request.messages[0].content = vec![Content::Text {
+        text: "Say hello in one short sentence. /no_think".into(),
+    }];
+    check_connection(&state, &request).unwrap();
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sink = capnp_rpc::new_client(Sink {
+        seen: seen.clone(),
+        stall: false,
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(150),
+        execute(state.clone(), request.clone(), Some(sink)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.reason, Reason::Complete, "{result:?}");
+    assert!(result
+        .content
+        .iter()
+        .any(|c| matches!(c, Content::Text {text} if !text.is_empty())));
+    assert!(seen.borrow().iter().any(|e| e == "delta"));
+    println!("PASS live text streaming, usage {:?}", result.usage);
+
+    request.tools = vec![Tool {
+        name: "get_weather".into(),
+        description: "Get current weather for a city.".into(),
+        schema: json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+    }];
+    request.messages[0].content = vec![Content::Text {
+        text: "Call get_weather for Paris now. Do not guess the weather. /no_think".into(),
+    }];
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(150),
+        execute(state.clone(), request.clone(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.reason, Reason::ToolCalls, "{result:?}");
+    let replies: Vec<_> = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(name, "get_weather");
+                let args: Value = serde_json::from_str(arguments).unwrap();
+                assert!(args["city"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("paris"));
+                Some(Content::ToolResult {
+                    call_id: id.clone(),
+                    text: "Paris: sunny, 19 degrees Celsius.".into(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!replies.is_empty());
+    request.messages.push(Message {
+        assistant: true,
+        content: result.content,
+    });
+    request.messages.push(Message {
+        assistant: false,
+        content: replies,
+    });
+    request.validate().unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(150),
+        execute(state.clone(), request.clone(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.reason, Reason::Complete, "{result:?}");
+    assert!(result
+        .content
+        .iter()
+        .any(|c| matches!(c, Content::Text {text} if !text.is_empty())));
+    println!("PASS live tool call and result replay");
+
+    request.tools.clear();
+    request.messages.truncate(1);
+    request.max_tokens = 4096;
+    request.messages[0].content = vec![Content::Text {
+        text: "Count from 1 to 1000, one number per line. /no_think".into(),
+    }];
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sink: wire::generation_events::Client = capnp_rpc::new_client(Sink {
+        seen: seen.clone(),
+        stall: false,
+    });
+    let generation = start_generation(execute(state, request, Some(sink.clone())), Some(sink));
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !seen.borrow().iter().any(|e| e == "delta") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("live generation must emit before cancellation");
+    generation.cancel_request().send().promise.await.unwrap();
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        generation.finish_request().send().promise,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        finished
+            .get()
+            .unwrap()
+            .get_result()
+            .unwrap()
+            .get_finish_reason()
+            .unwrap(),
+        Reason::Cancelled
+    );
+    println!("PASS cancellation after live output (provider compute reclamation not measured)");
+}
