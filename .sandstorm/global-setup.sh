@@ -11,9 +11,14 @@ set -euo pipefail
 CURL_OPTS="--silent --show-error --location"
 echo localhost > /etc/hostname
 hostname localhost
-. /opt/app/.sandstorm/.generated/runtime.env
+RUNTIME_ENV=/opt/app/.sandstorm/.generated/runtime.env
+HAS_RUNTIME_ENV=false
+if [[ -f "${RUNTIME_ENV}" ]]; then
+    . "${RUNTIME_ENV}"
+    HAS_RUNTIME_ENV=true
+fi
 
-SANDSTORM_INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/mnutt/sandstorm/refs/heads/default-mongo-7/install.sh"
+SANDSTORM_INSTALL_SCRIPT_URL="https://install.sandstorm.org/"
 SANDSTORM_PACKAGE_URL="${SANDSTORM_DOWNLOAD_URL:-}"
 
 # Grub updates don't silent install well
@@ -21,8 +26,9 @@ apt-mark hold grub-pc || true
 apt-get update
 apt-get upgrade -y
 
-# Install curl needed below, and gnupg for package signing
-apt-get install -y curl gnupg netcat-openbsd
+# Install curl needed below, gnupg for package signing, capnp for temporary
+# package definition generation, and netcat for apt-cacher-ng detection.
+apt-get install -y curl gnupg capnproto netcat-openbsd
 
 # Make the primary guest user part of the sandstorm group so that commands like
 # `spk dev` work across providers.
@@ -66,9 +72,9 @@ if [[ -n "${SANDSTORM_PACKAGE_URL}" ]]; then
     echo "========================================"
     echo
 else
-    SANDSTORM_CURRENT_VERSION=$(curl $CURL_OPTS -f "https://install.sandstorm.io/dev?from=0&type=install")
+    SANDSTORM_CURRENT_VERSION=$(curl $CURL_OPTS -f "https://install.sandstorm.org/dev?from=0&type=install")
     SANDSTORM_PACKAGE="sandstorm-$SANDSTORM_CURRENT_VERSION.tar.xz"
-    SANDSTORM_PACKAGE_URL="https://dl.sandstorm.io/$SANDSTORM_PACKAGE"
+    SANDSTORM_PACKAGE_URL="https://dl.sandstorm.org/$SANDSTORM_PACKAGE"
 fi
 
 if [[ ! -f /host-dot-sandstorm/caches/$SANDSTORM_PACKAGE ]] ; then
@@ -80,7 +86,11 @@ if [[ ! -f /host-dot-sandstorm/caches/$SANDSTORM_PACKAGE ]] ; then
 fi
 if [ ! -e /opt/sandstorm/latest/sandstorm ] ; then
     echo -n "Installing Sandstorm version ${SANDSTORM_CURRENT_VERSION}..."
-    REPORT=no bash /host-dot-sandstorm/caches/install.sh -d -e -p "${SANDSTORM_GUEST_PORT}" "/host-dot-sandstorm/caches/$SANDSTORM_PACKAGE" >/dev/null
+    INSTALL_ARGS=(-d -e)
+    if [[ "${HAS_RUNTIME_ENV}" == true ]]; then
+        INSTALL_ARGS+=(-p "${SANDSTORM_GUEST_PORT}")
+    fi
+    REPORT=no bash /host-dot-sandstorm/caches/install.sh "${INSTALL_ARGS[@]}" "/host-dot-sandstorm/caches/$SANDSTORM_PACKAGE" >/dev/null
     echo "...done."
 fi
 modprobe ip_tables
@@ -90,15 +100,20 @@ fi
 # Bind to all addresses, so the vagrant port-forward works.
 sudo sed --in-place='' \
         --expression='s/^BIND_IP=.*/BIND_IP=0.0.0.0/' \
-        --expression="s#^PORT=.*#PORT=${SANDSTORM_GUEST_PORT}#" \
-        --expression="s#^BASE_URL=.*#BASE_URL=${SANDSTORM_BASE_URL}#" \
-        --expression="s#^WILDCARD_HOST=.*#WILDCARD_HOST=${SANDSTORM_WILDCARD_HOST}#" \
         /opt/sandstorm/sandstorm.conf
-
-if [[ -n "${SANDSTORM_PACKAGE_URL}" ]]; then
+if [[ "${HAS_RUNTIME_ENV}" == true ]]; then
     sudo sed --in-place='' \
-	--expression='s/^UPDATE_CHANNEL=.*/UPDATE_CHANNEL=none/' \
-	/opt/sandstorm/sandstorm.conf
+            --expression="s#^PORT=.*#PORT=${SANDSTORM_GUEST_PORT}#" \
+            --expression="s#^BASE_URL=.*#BASE_URL=${SANDSTORM_BASE_URL}#" \
+            --expression="s#^WILDCARD_HOST=.*#WILDCARD_HOST=${SANDSTORM_WILDCARD_HOST}#" \
+            /opt/sandstorm/sandstorm.conf
+fi
+
+# Custom development builds must not be replaced by the public update channel.
+if [[ -n "${SANDSTORM_DOWNLOAD_URL:-}" ]]; then
+    sudo sed --in-place='' \
+        --expression='s/^UPDATE_CHANNEL=.*/UPDATE_CHANNEL=none/' \
+        /opt/sandstorm/sandstorm.conf
 fi
 
 # Force vagrant-spk to use the strict CSP, see sandstorm#3424 for details.
