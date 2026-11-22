@@ -7,3 +7,6 @@
 /.sandstorm/sandstorm-pkgdef-host.capnp
 /.sandstorm/host-pkgdef.*
 /sandstorm-files-host.list
+
+/sandstorm-pkgdef-host.capnp
+/.host-pkgdef.*

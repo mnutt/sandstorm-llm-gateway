@@ -6,18 +6,18 @@ set -euo pipefail
 # Override SANDSTORM_HOME if the server is installed somewhere else.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 server="${SANDSTORM_HOME:-/opt/sandstorm}"
-definition=.sandstorm/sandstorm-pkgdef-host.capnp
+definition=sandstorm-pkgdef-host.capnp
 
 command -v capnp >/dev/null
 command -v spk >/dev/null
 test -x "$server/latest/bin/sandstorm-http-bridge"
 
 # Generate shared metadata rather than maintaining a second manifest.
-temporary=$(mktemp .sandstorm/host-pkgdef.XXXXXX)
+temporary=$(mktemp .host-pkgdef.XXXXXX)
 trap 'rm -f "$temporary"' EXIT
 {
   printf '@0xbecab8a04ebad5af;\nusing Spk = import "/sandstorm/package.capnp";\n'
-  printf 'using Original = import "sandstorm-pkgdef.capnp";\n'
+  printf 'using Original = import ".sandstorm/sandstorm-pkgdef.capnp";\n'
   printf 'const pkgdef :Spk.PackageDefinition = (\n'
   printf '  bridgeConfig = Original.bridgeConfig,\n'
   for field in id manifest alwaysInclude; do
@@ -32,7 +32,7 @@ trap 'rm -f "$temporary"' EXIT
   cat <<EOF
   fileList = "sandstorm-files-host.list",
   sourceMap = (searchPath = [
-    (packagePath = "opt/app", sourcePath = "..",
+    (packagePath = "opt/app", sourcePath = ".",
      hidePaths = [".git", ".aws", ".agents", ".codex"]),
     (packagePath = "sandstorm-http-bridge", sourcePath = $bridge_path),
     (sourcePath = "/",
