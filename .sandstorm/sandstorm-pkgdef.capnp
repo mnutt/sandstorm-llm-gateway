@@ -166,7 +166,10 @@ const pkgdef :Spk.PackageDefinition = (
   # not have been detected as a dependency during `spk dev`. If you list
   # a directory here, its entire contents will be included recursively.
 
-  bridgeConfig = (
+  bridgeConfig = .bridgeConfig,
+);
+
+const bridgeConfig :Spk.BridgeConfig = (
     saveIdentityCaps = true,
     expectAppHooks = true,
     viewInfo = (
@@ -199,8 +202,7 @@ const pkgdef :Spk.PackageDefinition = (
       ],
     ),
 
-  ),
-);
+  );
 
 const myCommand :Spk.Manifest.Command = (
   # Here we define the command used to start up your server.

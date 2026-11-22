@@ -3,3 +3,7 @@
 *.spk
 /node_modules
 /NvVars
+/.sandstorm/sandstorm-files-host.list
+/.sandstorm/sandstorm-pkgdef-host.capnp
+/.sandstorm/host-pkgdef.*
+/sandstorm-files-host.list
