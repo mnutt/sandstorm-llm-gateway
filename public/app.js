@@ -143,6 +143,23 @@ function renderSummary(stats) {
     : "Estimated USD · Last 500 logged requests";
 }
 
+function formatUsage(usage) {
+  if (!usage?.reported) return "Unavailable";
+  const parts = [`${formatInt(usage.prompt_tokens)} in`, `${formatInt(usage.completion_tokens)} out`];
+  if (usage.cache_read_tokens != null) {
+    parts.push(`${formatInt(usage.cache_read_tokens)} cached`);
+    if (usage.cache_read_tokens <= usage.prompt_tokens) {
+      parts.push(`${formatInt(usage.prompt_tokens - usage.cache_read_tokens)} uncached`);
+    }
+  }
+  if (usage.cache_write_tokens != null) parts.push(`${formatInt(usage.cache_write_tokens)} cache writes`);
+  return `${formatInt(usage.total_tokens)} (${parts.join(" / ")})`;
+}
+
+function escapeTableText(value) {
+  return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 function renderStats(stats) {
   state.stats = stats;
   renderSummary(stats);
@@ -153,8 +170,8 @@ function renderStats(stats) {
         <tr>
           <td>${new Date(entry.timestamp).toLocaleTimeString()}</td>
           <td>${entry.provider || ""}</td>
-          <td>${entry.model || ""}</td>
-          <td>${entry.usage?.reported ? `${formatInt(entry.usage.total_tokens)} (${formatInt(entry.usage.prompt_tokens)} in / ${formatInt(entry.usage.completion_tokens)} out)` : "Unavailable"}</td>
+          <td>${escapeTableText(entry.model)}</td>
+          <td>${formatUsage(entry.usage)}</td>
           <td>${formatCost(entry.cost_estimate?.usd)}</td>
           <td>${entry.latency || 0}</td>
           <td>${entry.status === "success" ? "200" : entry.status || "error"}</td>

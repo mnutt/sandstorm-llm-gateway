@@ -63,6 +63,8 @@ pub struct ResultData {
     pub content: Vec<Content>,
     #[serde(skip)]
     pub reason: wire::generation_result::FinishReason,
+    #[serde(skip)]
+    pub cost_estimate: Option<crate::pricing::CostEstimate>,
     pub usage: Usage,
     pub error: String,
 }
@@ -72,6 +74,7 @@ impl ResultData {
             model: String::new(),
             content: vec![],
             reason: wire::generation_result::FinishReason::Failed,
+            cost_estimate: None,
             usage: Usage::default(),
             error: message.into(),
         }

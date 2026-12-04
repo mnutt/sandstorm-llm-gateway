@@ -2,12 +2,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-// USD per million tokens, verified 2026-09-30. Update these together with the date.
+// USD per million tokens, last updated 2026-11-27.
 // https://developers.openai.com/api/docs/pricing
 // https://developers.openai.com/api/docs/models/gpt-4.1[-mini|-nano]
 // https://developers.openai.com/api/docs/models/gpt-6-sol
+// https://developers.openai.com/api/docs/models/gpt-6.2-sol
 // Cache accounting: https://developers.openai.com/api/docs/guides/prompt-caching
-const PRICING_DATE: &str = "2026-09-30";
+const PRICING_DATE: &str = "2026-11-27";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostEstimate {
@@ -55,7 +56,7 @@ fn calculate(
         "gpt-4.1-nano" | "gpt-4.1-nano-2025-04-14" => (0.1, 0.025, 0.1, 0.4, false),
         "gpt-6-astra" => (10.0, 1.0, 12.5, 50.0, true),
         "gpt-6-sol" => (2.0, 0.2, 2.5, 10.0, true),
-        "gpt-6.1-sol" => (2.0, 0.1, 2.5, 10.0, true),
+        "gpt-6.1-sol" | "gpt-6.2-sol" => (2.0, 0.1, 2.5, 10.0, true),
         "gpt-6-luna" => (0.1, 0.01, 0.125, 0.5, true),
         _ => return Err("No verified pricing for this model."),
     };
@@ -68,6 +69,7 @@ fn calculate(
         "default" | "auto" => 1.0,
         "flex" if long_context => 0.5,
         "priority" | "fast" if long_context => 2.0,
+        "ultrafast" if model == "gpt-6.2-sol" => sol_ultrafast_multiplier(chrono::Utc::now()),
         "ultrafast" if model == "gpt-6-astra" => 6.0,
         _ => return Err("No verified pricing for this service tier."),
     };
@@ -98,6 +100,21 @@ fn calculate(
         .ok_or("Missing output token count.")?;
     let cached = detail_tokens(usage, "cached_tokens")?;
     let writes = detail_tokens(usage, "cache_write_tokens")?;
+    let write_details = &usage["input_tokens_details"]["cache_write_tokens_details"];
+    let long_writes = if write_details.is_null() {
+        0
+    } else {
+        let short = write_details["ttl_30m_tokens"]
+            .as_u64()
+            .ok_or("Invalid cache write breakdown.")?;
+        let long = write_details["ttl_12h_tokens"]
+            .as_u64()
+            .ok_or("Invalid cache write breakdown.")?;
+        if short.checked_add(long) != Some(writes) {
+            return Err("Invalid cache write breakdown.");
+        }
+        long
+    };
     let ordinary = input
         .checked_sub(cached)
         .and_then(|n| n.checked_sub(writes))
@@ -107,13 +124,24 @@ fn calculate(
     let output_multiplier = if long { 1.5 } else { 1.0 };
     // Reasoning tokens are already included in output_tokens. Cached and written
     // tokens are subsets of input_tokens, so charge each input token exactly once.
-    Ok(
-        ((ordinary as f64 * input_rate + cached as f64 * cached_rate + writes as f64 * write_rate)
-            * input_multiplier
-            + output as f64 * output_rate * output_multiplier)
-            * tier_multiplier
-            / 1_000_000.0,
-    )
+    Ok(((ordinary as f64 * input_rate
+        + cached as f64 * cached_rate
+        + (writes - long_writes) as f64 * write_rate
+        + long_writes as f64 * (2.0 * write_rate))
+        * input_multiplier
+        + output as f64 * output_rate * output_multiplier)
+        * tier_multiplier
+        / 1_000_000.0)
+}
+
+fn sol_ultrafast_multiplier(at: chrono::DateTime<chrono::Utc>) -> f64 {
+    // The promotion ends at midnight Pacific on March 1 (UTC-8).
+    let end = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2027, 3, 1, 8, 0, 0).unwrap();
+    if at < end {
+        3.0
+    } else {
+        6.0
+    }
 }
 
 fn detail_tokens(usage: &Value, key: &str) -> Result<u64, &'static str> {
@@ -176,6 +204,18 @@ mod tests {
             value["service_tier"] = json!(tier);
             assert!((cost(&value) - standard * factor).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn sol_ultrafast_promotion_ends_at_midnight_pacific() {
+        assert_eq!(
+            sol_ultrafast_multiplier("2027-03-01T07:59:59Z".parse().unwrap()),
+            3.0
+        );
+        assert_eq!(
+            sol_ultrafast_multiplier("2027-03-01T08:00:00Z".parse().unwrap()),
+            6.0
+        );
     }
 
     #[test]

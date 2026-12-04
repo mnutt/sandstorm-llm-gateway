@@ -143,6 +143,8 @@ struct RequestLogEntry {
 struct Usage {
     #[serde(default)]
     reported: bool,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,

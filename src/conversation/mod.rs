@@ -190,10 +190,6 @@ async fn execute(
         .await
         .unwrap_or_else(ResultData::failed);
     let reported = result.usage.input.is_some() && result.usage.output.is_some();
-    let metadata = serde_json::json!({"model":result.model,"usage":{
-        "input_tokens":result.usage.input,"output_tokens":result.usage.output,
-        "input_tokens_details":{"cached_tokens":result.usage.cache_read.unwrap_or(0)}
-    }});
     let entry = crate::RequestLogEntry {
         id: format!(
             "log-{}",
@@ -220,6 +216,8 @@ async fn execute(
         latency: started.elapsed().as_millis() as u64,
         usage: crate::Usage {
             prompt_tokens: result.usage.input.unwrap_or(0),
+            cache_read_tokens: result.usage.cache_read,
+            cache_write_tokens: result.usage.cache_write,
             completion_tokens: result.usage.output.unwrap_or(0),
             total_tokens: result
                 .usage
@@ -228,12 +226,9 @@ async fn execute(
                 .saturating_add(result.usage.output.unwrap_or(0)),
             reported,
         },
-        cost_estimate: Some(crate::pricing::estimate(
-            &state.provider.base_url,
-            &model,
-            None,
-            if reported { Some(&metadata) } else { None },
-        )),
+        cost_estimate: Some(result.cost_estimate.clone().unwrap_or_else(|| {
+            crate::pricing::estimate(&state.provider.base_url, &model, None, None)
+        })),
     };
     if let Err(error) = crate::append_request_log(entry) {
         eprintln!("Could not log conversation: {error}");
@@ -328,6 +323,7 @@ async fn consume(
             let mut result = partial.borrow().clone();
             result.reason = wire::generation_result::FinishReason::Failed;
             result.usage.output = None;
+            result.cost_estimate = None;
             result.error = error;
             Ok(result)
         }

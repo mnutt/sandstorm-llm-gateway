@@ -48,6 +48,13 @@ test("summary labels missing usage and exposes input/output counts", () => {
   assert.equal(nodes["#summary-tokens"].textContent, "0");
 });
 
+test("request usage shows cache misses including writes and preserves older totals", () => {
+  const usage = {reported: true, total_tokens: 120, prompt_tokens: 100, completion_tokens: 20};
+  assert.equal(context.formatUsage(usage), "120 (100 in / 20 out)");
+  assert.equal(context.formatUsage({...usage, cache_read_tokens: 80, cache_write_tokens: 5}),
+    "120 (100 in / 20 out / 80 cached / 20 uncached / 5 cache writes)");
+});
+
 test("cost formatting preserves small charges and distinguishes unknown from zero", () => {
   assert.equal(context.formatCost(0), "$0.0000");
   assert.equal(context.formatCost(0.0000001), "<$0.000001");

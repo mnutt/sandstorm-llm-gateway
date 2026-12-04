@@ -70,6 +70,7 @@ impl Decoder {
                 model,
                 content: vec![],
                 reason: Reason::Unknown,
+                cost_estimate: None,
                 usage: Usage::default(),
                 error: String::new(),
             },
@@ -145,10 +146,14 @@ impl Decoder {
         update(&mut self.result.usage.input, &u["input_tokens"]);
         update(&mut self.result.usage.output, &u["output_tokens"]);
         match self.protocol {
-            Protocol::OpenAi => update(
-                &mut self.result.usage.cache_read,
-                &u["input_tokens_details"]["cached_tokens"],
-            ),
+            Protocol::OpenAi => {
+                let details = &u["input_tokens_details"];
+                update(&mut self.result.usage.cache_read, &details["cached_tokens"]);
+                update(
+                    &mut self.result.usage.cache_write,
+                    &details["cache_write_tokens"],
+                );
+            }
             Protocol::Anthropic => {
                 update(
                     &mut self.result.usage.cache_read,
@@ -238,6 +243,12 @@ impl Decoder {
                         if let Some(m) = v["response"]["model"].as_str() {
                             self.result.model = m.into();
                         }
+                        self.result.cost_estimate = Some(crate::pricing::estimate(
+                            &self.provider,
+                            &self.result.model,
+                            None,
+                            Some(&v["response"]),
+                        ));
                         self.result.reason = if kind == "response.incomplete" {
                             match v["response"]["incomplete_details"]["reason"].as_str() {
                                 Some("max_output_tokens") => Reason::OutputLimit,

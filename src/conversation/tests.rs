@@ -47,6 +47,35 @@ fn decoded(protocol: Protocol, values: Vec<Value>) -> (ResultData, Vec<Event>) {
     (decoder.finish(), emitted)
 }
 #[test]
+fn openai_completion_forwards_cache_writes_and_prices_the_reported_tier() {
+    let mut decoder = stream::Decoder::new(
+        Protocol::OpenAi,
+        "gpt-6.2-sol".into(),
+        "https://api.openai.com/v1".into(),
+    );
+    decoder
+        .push(json!({"type":"response.completed","response":{
+            "service_tier":"priority","usage":{"input_tokens":1000,"output_tokens":20,
+            "input_tokens_details":{"cached_tokens":600,"cache_write_tokens":100,
+            "cache_write_tokens_details":{"ttl_30m_tokens":40,"ttl_12h_tokens":60}}}
+        }}))
+        .unwrap();
+    let result = decoder.finish();
+    let mut message = capnp::message::Builder::new_default();
+    codec::result(message.init_root(), &result);
+    let usage = message
+        .get_root_as_reader::<wire::generation_result::Reader>()
+        .unwrap()
+        .get_usage()
+        .unwrap();
+    assert!(matches!(
+        usage.get_cache_write_tokens().unwrap().which().unwrap(),
+        wire::optional_count::Value(100)
+    ));
+    assert!((result.cost_estimate.unwrap().usd.unwrap() - 0.00252).abs() < 1e-12);
+}
+
+#[test]
 fn providers_share_text_events_usage_and_unknown_is_not_zero() {
     for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
         let (result, events) = decoded(protocol, events(protocol));
