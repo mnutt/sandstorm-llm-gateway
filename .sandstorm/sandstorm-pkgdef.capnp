@@ -173,7 +173,13 @@ const bridgeConfig :Spk.BridgeConfig = (
     saveIdentityCaps = true,
     expectAppHooks = true,
     viewInfo = (
-      matchRequests = [(tags = [(id = 0xbd5a94357d46e6aa, value = .conversationProfile)])],
+      matchRequests = [(tags = [(id = 0xbd5a94357d46e6aa, value = .conversationProfile,
+        displayInfo = (
+          title = (defaultText = Conversation.providerTitle),
+          verbPhrase = (defaultText = Conversation.providerVerbPhrase),
+          description = (defaultText = Conversation.providerDescription),
+        ),
+      )])],
       permissions = [
         (
           name = "configure",

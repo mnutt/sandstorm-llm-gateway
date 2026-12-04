@@ -37,10 +37,22 @@ impl bridge_wire::app_hooks::Server<capnp::text::Owned> for Hooks {
         Ok(())
     }
 }
+fn display_info(mut info: powerbox_capnp::powerbox_display_info::Builder<'_>) {
+    info.reborrow()
+        .init_title()
+        .set_default_text(wire::PROVIDER_TITLE);
+    info.reborrow()
+        .init_verb_phrase()
+        .set_default_text(wire::PROVIDER_VERB_PHRASE);
+    info.init_description()
+        .set_default_text(wire::PROVIDER_DESCRIPTION);
+}
+
 pub fn descriptor(mut d: powerbox_capnp::powerbox_descriptor::Builder<'_>) {
     let mut tags = d.reborrow().init_tags(1);
     let mut tag = tags.reborrow().get(0);
     tag.set_id(wire::conversation_provider::Client::TYPE_ID);
+    display_info(tag.reborrow().init_display_info());
     codec::profile(tag.init_value().init_as::<wire::profile::Builder>());
 }
 pub fn start_bridge(context: AppContext) -> OfferSender {
@@ -112,9 +124,7 @@ async fn fulfill(
     permissions.set(0, false);
     permissions.set(1, true);
     descriptor(p.reborrow().init_descriptor());
-    p.init_display_info()
-        .init_title()
-        .set_default_text("Conversation provider");
+    display_info(p.init_display_info());
     fulfill.send().promise.await?;
     Ok(())
 }

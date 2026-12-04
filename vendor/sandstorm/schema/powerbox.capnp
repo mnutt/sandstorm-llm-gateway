@@ -146,6 +146,10 @@ struct PowerboxDescriptor {
     # `(category = "video")`, which effectively translates to a query for "video/*". (Your query
     # descriptor would have a second tag to indicate what Cap'n Proto interface the resulting
     # capability should implement.)
+
+    displayInfo @2 :PowerboxDisplayInfo;
+    # Optional app-supplied text for displaying this tag, for example in Grain Settings.
+    # Powerbox matching uses only id and value. Display text does not confer authority.
   }
 
   quality @1 :MatchQuality = acceptable;

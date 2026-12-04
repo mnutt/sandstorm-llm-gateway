@@ -1,5 +1,10 @@
 @0xa029b4158d5a4096;
 
+# Display text for this interface in Powerbox descriptors and capability grants.
+const providerTitle :Text = "Conversation provider";
+const providerVerbPhrase :Text = "can generate model responses";
+const providerDescription :Text = "Lists the gateway’s configured models and generates responses through its connected provider. Requests can include images and tool definitions, and responses can stream as they arrive. Requests may incur charges on the connected provider account.";
+
 # Provider-neutral, stateless conversation protocol. The interface ID is the
 # Powerbox tag ID; its value is Profile. Unknown requested features MUST fail.
 interface ConversationProvider @0xbd5a94357d46e6aa {

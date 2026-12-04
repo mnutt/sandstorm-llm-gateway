@@ -530,6 +530,16 @@ async fn capability_save_restore_and_profile_use_native_interface() {
     let saved = persistent.save_request().send().promise.await.unwrap();
     let id = saved.get().unwrap().get_object_id().unwrap();
     assert_eq!(id, OBJECT_ID);
+    assert_eq!(
+        saved
+            .get()
+            .unwrap()
+            .get_label()
+            .unwrap()
+            .get_default_text()
+            .unwrap(),
+        wire::PROVIDER_TITLE
+    );
     let hooks: app_hooks::Client<capnp::text::Owned> =
         capnp_rpc::new_client(bridge::Hooks { context });
     let mut restore = hooks.restore_request();
@@ -558,11 +568,22 @@ async fn capability_save_restore_and_profile_use_native_interface() {
     let descriptor = message
         .get_root_as_reader::<crate::powerbox_capnp::powerbox_descriptor::Reader>()
         .unwrap();
-    use capnp::traits::HasTypeId;
+    let tag = descriptor.get_tags().unwrap().get(0);
+    let info = tag.get_display_info().unwrap();
     assert_eq!(
-        descriptor.get_tags().unwrap().get(0).get_id(),
-        wire::conversation_provider::Client::TYPE_ID
+        info.get_title().unwrap().get_default_text().unwrap(),
+        wire::PROVIDER_TITLE
     );
+    assert_eq!(
+        info.get_verb_phrase().unwrap().get_default_text().unwrap(),
+        wire::PROVIDER_VERB_PHRASE
+    );
+    assert_eq!(
+        info.get_description().unwrap().get_default_text().unwrap(),
+        wire::PROVIDER_DESCRIPTION
+    );
+    use capnp::traits::HasTypeId;
+    assert_eq!(tag.get_id(), wire::conversation_provider::Client::TYPE_ID);
 }
 
 #[tokio::test(flavor = "current_thread")]

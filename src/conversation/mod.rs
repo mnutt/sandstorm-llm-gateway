@@ -34,7 +34,7 @@ impl app_persistent::Server<capnp::text::Owned> for Provider {
         results
             .get()
             .init_label()
-            .set_default_text("Conversation provider");
+            .set_default_text(wire::PROVIDER_TITLE);
         Ok(())
     }
 }
