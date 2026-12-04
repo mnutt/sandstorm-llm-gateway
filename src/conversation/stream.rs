@@ -52,7 +52,8 @@ pub struct Decoder {
     pub result: ResultData,
     keys: HashMap<String, u32>,
     closed: HashSet<u32>,
-    pub terminal: bool,
+    terminal: bool,
+    logged_trailing_event: bool,
     retained: usize,
     provider: String,
     requested_model: String,
@@ -77,6 +78,7 @@ impl Decoder {
             keys: HashMap::new(),
             closed: HashSet::new(),
             terminal: false,
+            logged_trailing_event: false,
             retained: 0,
             provider,
             thinking: HashMap::new(),
@@ -168,7 +170,16 @@ impl Decoder {
     }
     pub fn push(&mut self, v: Value) -> Result<Vec<Event>, String> {
         if self.terminal {
-            return Err("Provider sent data after completion".into());
+            if !self.logged_trailing_event {
+                let kind = v["type"].as_str().unwrap_or("<missing type>");
+                let kind: String = kind.chars().take(128).collect();
+                eprintln!(
+                    "Ignoring trailing {:?} event {kind:?} after {:?}",
+                    self.protocol, self.result.reason
+                );
+                self.logged_trailing_event = true;
+            }
+            return Ok(Vec::new());
         }
         let mut out = vec![];
         let kind = v["type"].as_str().ok_or("Provider event has no type")?;

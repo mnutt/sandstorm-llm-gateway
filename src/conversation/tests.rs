@@ -164,6 +164,33 @@ fn request_mapping_preserves_tool_round_trips_and_images() {
     assert!(r.validate().is_err());
 }
 #[test]
+fn later_json_events_preserve_the_first_terminal_result() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let mut complete = events(protocol);
+        let failure = match protocol {
+            Protocol::OpenAi => {
+                json!({"type":"response.failed","response":{"error":{"message":"quota exceeded"}}})
+            }
+            Protocol::Anthropic => json!({"type":"error","error":{"message":"quota exceeded"}}),
+        };
+        let terminal = complete.last().unwrap().clone();
+        complete.extend([failure.clone(), terminal.clone()]);
+        let (result, emitted) = decoded(protocol, complete);
+        assert_eq!(result.reason, Reason::Complete);
+        assert!(result.error.is_empty());
+        assert_eq!(result.usage.output, Some(3));
+        assert_eq!(emitted.len(), 3);
+
+        let (result, emitted) = decoded(
+            protocol,
+            vec![failure.clone(), terminal, json!({"type":"ping"})],
+        );
+        assert_eq!(result.reason, Reason::Failed);
+        assert_eq!(result.error, failure.to_string());
+        assert!(emitted.is_empty());
+    }
+}
+#[test]
 fn fragmented_utf8_sse_and_truncated_streams() {
     for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
         let input = events(protocol)
