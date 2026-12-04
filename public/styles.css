@@ -535,3 +535,21 @@ tbody tr:nth-child(odd) {
     align-items: flex-start;
   }
 }
+
+#model-checkboxes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  max-height: 14rem;
+  overflow: auto;
+}
+
+#model-checkboxes label {
+  padding: 0.2rem;
+  overflow-wrap: anywhere;
+}
+
+#model-checkboxes input {
+  all: revert;
+  vertical-align: middle;
+  margin-right: 0.4rem;
+}

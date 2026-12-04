@@ -95,7 +95,6 @@ test("provider settings no longer collect credentials", () => {
     "provider.baseUrl": "https://api.openai.com/v1",
     "provider.defaultModel": "model",
     "provider.authentication": "none",
-    "gateway.modelAllowlist": "model",
     "testChat.systemPrompt": "Be concise"
   };
   const form = { elements: { namedItem(name) {
@@ -105,7 +104,8 @@ test("provider settings no longer collect credentials", () => {
   const result = JSON.parse(JSON.stringify(context.readForm(form)));
   assert.deepEqual(result.provider, { authentication: "none", baseUrl: "https://api.openai.com/v1", defaultModel: "model" });
   const html = fs.readFileSync(`${__dirname}/../public/index.html`, "utf8");
-  assert.doesNotMatch(html, /name="provider\.apiKey"/);
+  assert.doesNotMatch(html, /name="provider\.apiKey"|name="gateway\.modelAllowlist"/);
+  assert.match(html, /<select name="provider\.defaultModel"/);
 });
 
 test("provider readiness follows the saved capability", () => {
@@ -123,4 +123,27 @@ test("provider readiness follows the saved capability", () => {
   ui.updateProviderSummary(data);
   assert.equal(nodes["#provider-status"].textContent, "Needs Config");
   assert.equal(nodes["#test-chat-section"].hidden, true);
+});
+
+test("fetched model selections preserve manual IDs and the saved chat allowlist", () => {
+  const ui = vm.createContext({});
+  vm.runInContext(source.slice(0, source.lastIndexOf("main().catch")), ui);
+  const nodes = {};
+  const element = () => ({
+    replaceChildren(...items) { this.items = items; },
+    append(...items) { this.items = items; },
+    addEventListener(event, handler) { this[event] = handler; }
+  });
+  ui.document = {createElement: element, querySelector: key => nodes[key] ||= element()};
+  vm.runInContext('state.models = ["main", "new"]; state.selectedModels = new Set(["custom"]); state.bootstrap = {state: {provider: {defaultModel: "main"}, gateway: {modelAllowlist: "custom"}}}; renderModelChoices("main")', ui);
+  const checks = Object.fromEntries(nodes["#model-checkboxes"].items.map(({items: [box, id]}) => [id, box]));
+  assert.ok(checks.main.checked && checks.main.disabled);
+  assert.ok(checks.custom.checked);
+  checks.new.checked = true;
+  checks.new.change();
+  assert.equal(vm.runInContext('[...state.selectedModels].join(", ")', ui), "custom, new");
+  ui.renderModelChoices();
+  assert.equal(nodes["#default-model"].value, "main");
+  assert.ok(nodes["#model-checkboxes"].items.find(label => label.items[1] === "new").items[0].checked);
+  assert.deepEqual(nodes["#chat-models"].items.map(option => option.value), ["main", "custom"]);
 });

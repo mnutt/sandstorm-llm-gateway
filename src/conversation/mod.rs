@@ -143,7 +143,7 @@ impl wire::generation::Server for Generation {
         }
     }
 }
-fn check_connection(state: &crate::PersistedState, request: &Request) -> Result<(), String> {
+fn check_saved_connection(state: &crate::PersistedState) -> Result<(), String> {
     if state.network.saved_token.is_empty() {
         return Err("Connect a provider through Powerbox first".into());
     }
@@ -153,6 +153,11 @@ fn check_connection(state: &crate::PersistedState, request: &Request) -> Result<
     {
         return Err("Reconnect after changing the provider URL or authentication".into());
     }
+    Ok(())
+}
+
+fn check_connection(state: &crate::PersistedState, request: &Request) -> Result<(), String> {
+    check_saved_connection(state)?;
     let url = crate::normalize_base_url(&state.provider.base_url)?;
     for block in request.messages.iter().flat_map(|m| &m.content) {
         if let Content::Continuation { provider, data, .. } = block {
@@ -235,6 +240,86 @@ async fn execute(
     }
     result
 }
+fn request_headers(
+    protocol: Protocol,
+    provider: &crate::ProviderSettings,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = crate::provider_request_headers(provider)?;
+    if protocol == Protocol::Anthropic {
+        headers.push(("anthropic-version".into(), "2023-06-01".into()));
+    }
+    Ok(headers)
+}
+
+pub async fn list_models(state: crate::PersistedState) -> Result<Vec<String>, String> {
+    check_saved_connection(&state)?;
+    let protocol = Protocol::for_url(&state.provider.base_url);
+    let headers = request_headers(protocol, &state.provider)?;
+    crate::with_bridge_client(move |bridge| async move {
+        let session =
+            crate::restore_saved_outbound_session(&bridge, &state.network.saved_token).await?;
+        fetch_models(session, protocol, headers).await
+    })
+    .await
+}
+
+async fn fetch_models(
+    session: crate::outbound::Client,
+    protocol: Protocol,
+    headers: Vec<(String, String)>,
+) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Model {
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Page {
+        data: Vec<Model>,
+        #[serde(default)]
+        has_more: bool,
+        last_id: Option<String>,
+    }
+
+    let mut models = std::collections::BTreeSet::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut path = String::from("models");
+    loop {
+        let response = crate::send_provider_request(
+            session.clone(),
+            crate::outbound::Method::Get,
+            &path,
+            Vec::new(),
+            headers.clone(),
+        )
+        .await?;
+        if !response.status.is_success() {
+            return Err(format!("Model listing returned HTTP {}", response.status));
+        }
+        let page: Page =
+            serde_json::from_slice(&response.body).map_err(|_| "Invalid provider model list")?;
+        models.extend(
+            page.data
+                .into_iter()
+                .map(|model| model.id)
+                .filter(|id| !id.trim().is_empty()),
+        );
+        if protocol != Protocol::Anthropic || !page.has_more {
+            return Ok(models.into_iter().collect());
+        }
+        let cursor = page
+            .last_id
+            .filter(|id| !id.is_empty())
+            .ok_or("Missing model list cursor")?;
+        if cursors.len() >= 100 || !cursors.insert(cursor.clone()) {
+            return Err("Provider model pagination did not finish".into());
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("after_id", &cursor)
+            .finish();
+        path = format!("models?{query}");
+    }
+}
+
 async fn execute_inner(
     state: crate::PersistedState,
     request: Request,
@@ -242,10 +327,7 @@ async fn execute_inner(
 ) -> Result<ResultData, String> {
     let protocol = Protocol::for_url(&state.provider.base_url);
     let body = serde_json::to_vec(&request.body(protocol)).map_err(|e| e.to_string())?;
-    let mut headers = crate::provider_request_headers(&state.provider)?;
-    if protocol == Protocol::Anthropic {
-        headers.push(("anthropic-version".into(), "2023-06-01".into()));
-    }
+    let headers = request_headers(protocol, &state.provider)?;
     crate::with_bridge_client(move |bridge| async move {
         let session =
             crate::restore_saved_outbound_session(&bridge, &state.network.saved_token).await?;
@@ -276,6 +358,7 @@ async fn consume(
     let mut head_tx = Some(head_tx);
     let send = crate::send_streaming_provider_request(
         session,
+        crate::outbound::Method::Post,
         protocol.path(),
         body,
         headers,

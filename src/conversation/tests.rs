@@ -424,21 +424,35 @@ impl outbound::Server for MockProvider {
         p: outbound::RequestStreamingParams,
         mut r: outbound::RequestStreamingResults,
     ) -> capnp::Result<()> {
-        assert_eq!(
-            p.get()?.get_path()?.to_str()?,
-            self.protocol.path().trim_start_matches('/')
-        );
-        let sink = p.get()?.get_response_stream()?;
-        let values = events(self.protocol);
+        let params = p.get()?;
+        let path = params.get_path()?.to_str()?;
+        let body = if params.get_method()? == outbound::Method::Get {
+            match (self.protocol, path) {
+                (Protocol::OpenAi, "models") => json!({"data":[{"id":"b"},{"id":"a"}]}),
+                (Protocol::Anthropic, "models") => {
+                    json!({"data":[{"id":"b"}],"last_id":"b/c","has_more":true})
+                }
+                (Protocol::Anthropic, "models?after_id=b%2Fc") => {
+                    json!({"data":[{"id":"a"},{"id":"b"}],"has_more":false})
+                }
+                _ => panic!("Unexpected model list path {path}"),
+            }
+            .to_string()
+        } else {
+            assert_eq!(path, self.protocol.path().trim_start_matches('/'));
+            events(self.protocol)
+                .iter()
+                .map(|value| format!("data: {value}\n\n"))
+                .collect()
+        };
+        let sink = params.get_response_stream()?;
         let task = tokio::task::spawn_local(async move {
-            for value in values {
-                // Exercise arbitrary transport fragmentation, including UTF-8.
-                for chunk in format!("data: {value}\n\n").as_bytes().chunks(7) {
-                    let mut call = sink.write_request();
-                    call.get().set_data(chunk);
-                    if call.send().promise.await.is_err() {
-                        return;
-                    }
+            // Exercise arbitrary transport fragmentation, including UTF-8.
+            for chunk in body.as_bytes().chunks(7) {
+                let mut call = sink.write_request();
+                call.get().set_data(chunk);
+                if call.send().promise.await.is_err() {
+                    return;
                 }
             }
             let _ = sink.done_request().send().promise.await;
@@ -450,6 +464,24 @@ impl outbound::Server for MockProvider {
         Ok(())
     }
 }
+#[tokio::test(flavor = "current_thread")]
+async fn lists_models_over_saved_session_and_follows_anthropic_pages() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+                let session = capnp_rpc::new_client(MockProvider {
+                    protocol,
+                    dropped: Rc::new(Cell::new(false)),
+                });
+                assert_eq!(
+                    fetch_models(session, protocol, vec![]).await.unwrap(),
+                    ["a", "b"]
+                );
+            }
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn both_providers_run_through_outgoing_http_and_native_events() {
     tokio::task::LocalSet::new()

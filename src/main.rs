@@ -332,6 +332,7 @@ fn run() -> Result<(), String> {
             .route("/api/settings", post(api_settings))
             .route("/api/network/claim", post(api_network_claim))
             .route("/api/network/disconnect", post(api_network_disconnect))
+            .route("/api/models", get(api_models))
             .route("/api/test-chat", post(api_test_chat))
             .route("/api/conversation/offer", post(api_conversation_offer))
             .layer(axum::Extension(offers))
@@ -517,6 +518,14 @@ async fn api_network_disconnect(
         }
     }
     Ok(Json(json!({ "ok": true, "warning": warning })))
+}
+
+async fn api_models(State(context): State<AppContext>) -> Result<Json<Value>, AppError> {
+    let state = context.snapshot().await;
+    let models = run_local_task(move || conversation::list_models(state))
+        .await
+        .map_err(bad_gateway_error)?;
+    Ok(Json(json!({ "models": models })))
 }
 
 async fn api_test_chat(
@@ -969,9 +978,9 @@ fn provider_request_headers(provider: &ProviderSettings) -> Result<Vec<(String, 
     .collect())
 }
 
-#[cfg(test)]
 async fn send_provider_request(
     session: outbound::Client,
+    method: outbound::Method,
     provider_path: &str,
     body: Vec<u8>,
     provider_headers: Vec<(String, String)>,
@@ -981,6 +990,7 @@ async fn send_provider_request(
     let mut headers = Some(head_tx);
     let send = send_streaming_provider_request(
         session,
+        method,
         provider_path,
         body,
         provider_headers,
@@ -1041,7 +1051,6 @@ fn decode_outbound_response(
     Ok(OutgoingResponse {
         status,
         headers,
-        #[cfg(test)]
         body: Vec::new(),
     })
 }
@@ -1120,7 +1129,6 @@ async fn log_http_request(request: axum::extract::Request, next: Next) -> AxumRe
 struct OutgoingResponse {
     status: StatusCode,
     headers: HeaderMap,
-    #[cfg(test)]
     body: Vec<u8>,
 }
 
@@ -1378,6 +1386,7 @@ impl util_capnp::byte_stream::Server for ProviderBodyStream {
 
 async fn send_streaming_provider_request(
     session: outbound::Client,
+    method: outbound::Method,
     provider_path: &str,
     body: Vec<u8>,
     provider_headers: Vec<(String, String)>,
@@ -1392,15 +1401,19 @@ async fn send_streaming_provider_request(
     let mut request = session.request_streaming_request();
     {
         let mut params = request.get();
-        params.set_method(outbound::Method::Post);
+        params.set_method(method);
         params.set_path(provider_path.trim_start_matches('/'));
         params.set_response_stream(sink);
         let mut fields = provider_headers;
-        fields.push(("content-type".into(), "application/json".into()));
-        fields.push((
-            "accept".into(),
-            "text/event-stream, application/json".into(),
-        ));
+        if method == outbound::Method::Get {
+            fields.push(("accept".into(), "application/json".into()));
+        } else {
+            fields.push(("content-type".into(), "application/json".into()));
+            fields.push((
+                "accept".into(),
+                "text/event-stream, application/json".into(),
+            ));
+        }
         let mut target = params.init_headers(fields.len() as u32);
         for (i, (name, value)) in fields.iter().enumerate() {
             let mut field = target.reborrow().get(i as u32);
@@ -1616,10 +1629,15 @@ mod streaming_tests {
                         mode,
                         dropped: dropped.clone(),
                     });
-                    let response =
-                        send_provider_request(session, "/responses", b"{}".to_vec(), Vec::new())
-                            .await
-                            .unwrap();
+                    let response = send_provider_request(
+                        session,
+                        outbound::Method::Post,
+                        "/responses",
+                        b"{}".to_vec(),
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         response.status.as_u16(),
                         if mode == "json-error" { 429 } else { 200 }
@@ -1652,6 +1670,7 @@ mod streaming_tests {
                     let task = tokio::task::spawn_local(async move {
                         send_streaming_provider_request(
                             session,
+                            outbound::Method::Post,
                             "/responses",
                             b"{}".to_vec(),
                             Vec::new(),

@@ -62,7 +62,7 @@
                 </label>
                 <label>
                   Default Model
-                  <input type="text" name="provider.defaultModel" />
+                  <select name="provider.defaultModel" id="default-model"></select>
                 </label>
               </div>
               <label>Authentication
@@ -82,12 +82,18 @@
                 </label>
                 </div>
               </div>
-              <div class="grid two">
-                <label>
-                  Model Allowlist
-                  <input type="text" name="gateway.modelAllowlist" />
-                </label>
-              </div>
+              <fieldset>
+                <legend>Allowed models</legend>
+                <button type="button" id="refresh-models">Refresh model list</button>
+                <p id="model-list-status" class="field-note" role="status"></p>
+                <div id="model-checkboxes"></div>
+                <span class="field-note">The default model is always allowed.</span>
+                <details>
+                  <summary>Add an unlisted model</summary>
+                  <label>Model ID <input id="custom-model" type="text" /></label>
+                  <button type="button" id="add-custom-model">Add model</button>
+                </details>
+              </fieldset>
               <label>
                 System Prompt
                 <textarea name="testChat.systemPrompt" rows="3"></textarea>
@@ -113,9 +119,10 @@
               </label>
               <label>
                 Model
-                <input type="text" name="model" placeholder="Leave blank to use the default model." />
+                <input type="text" name="model" list="chat-models" placeholder="Leave blank to use the default model." />
               </label>
             </div>
+            <datalist id="chat-models"></datalist>
             <label>
                 Message
               <textarea name="message" rows="4" placeholder="Ask a test question..."></textarea>

@@ -1,6 +1,9 @@
 const state = {
   bootstrap: null,
   stats: null,
+  models: [],
+  selectedModels: new Set(),
+  modelConnection: null,
   providerEditorOpen: false
 };
 
@@ -40,7 +43,7 @@ function readForm(form) {
       defaultModel: form.elements.namedItem("provider.defaultModel").value
     },
     gateway: {
-      modelAllowlist: form.elements.namedItem("gateway.modelAllowlist").value
+      modelAllowlist: [...state.selectedModels].join(", ")
     },
     testChat: {
       systemPrompt: form.elements.namedItem("testChat.systemPrompt").value
@@ -188,7 +191,7 @@ function renderStats(stats) {
 function updateProviderSummary(data) {
   const providerName = providerDisplayName(data.state.provider.baseUrl);
   const totals = state.stats?.totals || {};
-  const modelCount = data.state.provider.defaultModel ? 1 : 0;
+  const modelCount = new Set([data.state.provider.defaultModel, ...listedModels(data.state.gateway?.modelAllowlist || "")].filter(Boolean)).size;
   const configured = Boolean(data.state.network.savedToken);
 
   qs("#provider-name").textContent = providerName;
@@ -208,11 +211,81 @@ function updateProviderSummary(data) {
   }
 }
 
+function listedModels(value) {
+  return value.split(",").map(id => id.trim()).filter(Boolean);
+}
+
+function fillModelOptions(selector, ids, emptyLabel = "") {
+  qs(selector).replaceChildren(...ids.map(id => {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = id || emptyLabel;
+    return option;
+  }));
+}
+
+function renderModelChoices(defaultId = qs("#default-model").value) {
+  const saved = state.bootstrap.state;
+  const selected = state.selectedModels;
+  const ids = [...new Set([...state.models, ...listedModels(saved.gateway.modelAllowlist),
+    saved.provider.defaultModel, ...selected, defaultId].filter(Boolean))].sort();
+  fillModelOptions("#default-model", ["", ...ids], "No default model");
+  qs("#default-model").value = defaultId;
+  const allowed = new Set([saved.provider.defaultModel, ...listedModels(saved.gateway.modelAllowlist)].filter(Boolean));
+  fillModelOptions("#chat-models", allowed.size ? [...allowed] : state.models);
+  qs("#model-checkboxes").replaceChildren(...ids.map(id => {
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = id === defaultId || selected.has(id);
+    checkbox.disabled = id === defaultId || id.includes(",");
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selected.add(id);
+      else selected.delete(id);
+
+    });
+    label.append(checkbox, id);
+    return label;
+  }));
+}
+
+async function refreshModels() {
+  const connection = state.modelConnection;
+  if (!connection) return;
+  qs("#refresh-models").disabled = true;
+  setStatus("#model-list-status", "Loading models…");
+  try {
+    const { models } = await fetchJson("/api/models");
+    if (state.modelConnection !== connection) return;
+    state.models = models;
+    renderModelChoices();
+    setStatus("#model-list-status", models.length ? "" : "The provider returned no models.");
+  } catch (error) {
+    if (state.modelConnection === connection) setStatus("#model-list-status", error.message, true);
+  } finally {
+    if (state.modelConnection === connection) qs("#refresh-models").disabled = false;
+  }
+}
+
 function renderBootstrap(data) {
+  qs("#custom-model").value = "";
+  qs("#custom-model").setCustomValidity("");
   state.bootstrap = data;
+  state.selectedModels = new Set(listedModels(data.state.gateway.modelAllowlist));
   fillForm(qs("#settings-form"), data.state);
   qs("#openai-settings").hidden = data.state.provider.baseUrl.trim().replace(/\/+$/, "") !== "https://api.openai.com/v1";
   updateProviderSummary(data);
+  const { network, provider } = data.state;
+  const connection = network.savedToken ? JSON.stringify([network.connectedAt, provider.baseUrl,
+    provider.authentication, provider.organization, provider.project]) : "";
+  if (connection !== state.modelConnection) {
+    state.modelConnection = connection;
+    state.models = [];
+    qs("#refresh-models").disabled = !connection;
+    if (connection) refreshModels();
+    else setStatus("#model-list-status", "Connect the provider to fetch its models.");
+  }
+  renderModelChoices(provider.defaultModel);
   setStatus(
     "#network-status",
     data.state.network.savedToken
@@ -366,7 +439,6 @@ function wireChat() {
       qs("#chat-output").textContent = summary.text;
       qs("#chat-raw-output").textContent = JSON.stringify(result, null, 2);
       await refreshStats();
-      await refreshBootstrap();
     } catch (error) {
       qs("#chat-meta").textContent = "Latest response failed.";
       qs("#chat-output").textContent = error.message;
@@ -399,6 +471,21 @@ async function main() {
       await fetchJson("/api/conversation/offer", { method: "POST" });
     } catch (error) { setStatus("#network-status", error.message, true); }
   });
+  qs("#refresh-models").addEventListener("click", refreshModels);
+  qs("#default-model").addEventListener("change", () => renderModelChoices());
+  qs("#add-custom-model").addEventListener("click", () => {
+    const field = qs("#custom-model");
+    const id = field.value.trim();
+    if (!id || id.includes(",")) {
+      field.setCustomValidity("Enter a single model ID.");
+      field.reportValidity();
+      return;
+    }
+    state.selectedModels.add(id);
+    field.value = "";
+    renderModelChoices();
+  });
+  qs("#custom-model").addEventListener("input", event => event.target.setCustomValidity(""));
   wireSettings();
   wireChat();
   wireProviderButtons();

@@ -29,8 +29,9 @@ upstream model or connection at the time it is granted.
 
 `describe()` reports the configured model list, default, and adapter features.
 Feature support is not a guarantee that every configured upstream model supports
-images or tools. Model names come from the operator's configuration, not remote
-model discovery.
+images or tools. The settings UI can fetch available model IDs through the saved
+provider connection. Saving the default and allowlist determines which IDs
+`describe()` returns.
 
 ## Generating
 
