@@ -75,7 +75,9 @@ const pkgdef :Spk.PackageDefinition = (
 
       author = (
         contactEmail = "michael@nutt.im",
+        pgpSignature = embed "pgp-signature",
       ),
+      pgpKeyring = embed "pgp-keyring",
 
       #description = (defaultText = embed "path/to/description.md"),
       # The app's description in Github-flavored Markdown format, to be displayed e.g.
