@@ -173,11 +173,6 @@ This run exposed two transport requirements now covered by automated tests:
 ignore exceptions from the optional `ByteStream.expectSize()` hint, and close the
 response channel on `done()` even if the peer retains the stream capability.
 
-Development VM notes: this machine required switching its Lima instance to 9p
-mounts after repeated KVM failures with VirtioFS. The custom Sandstorm build uses
-a low version number, so set `UPDATE_CHANNEL=none` in that development server's
-configuration to prevent an automatic replacement by an incompatible public build.
-
 * [OpenAI streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)
 * [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
 * [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create)

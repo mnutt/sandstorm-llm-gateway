@@ -66,18 +66,15 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
   delete @4 (path :Text, context :Context) -> Response;
   patch @17 (path :Text, content :PostContent, context :Context) -> Response;
 
-  postStreaming @5 (path :Text, mimeType :Text, context :Context, encoding :Text,
-                    expectedSize :UInt64 = 0)
+  postStreaming @5 (path :Text, mimeType :Text, context :Context, encoding :Text)
       -> (stream :RequestStream);
-  putStreaming @6 (path :Text, mimeType :Text, context :Context, encoding :Text,
-                   expectedSize :UInt64 = 0)
+  putStreaming @6 (path :Text, mimeType :Text, context :Context, encoding :Text)
       -> (stream :RequestStream);
   # Streaming post/put requests, useful when the input is large. If these throw `unimplemented`
   # exceptions, the caller should fall back to regular post() / put() on the assumption that the
   # app doesn't implement streaming.
   #
   # The optional `encoding` field represents the Content-Encoding header.
-  # `expectedSize`, when non-zero, is the exact number of bytes that will be written to the stream.
 
   openWebSocket @2 (path :Text, context :Context,
                     protocol :List(Text), clientStream :WebSocketStream)
@@ -158,8 +155,6 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
       # Values in this list that end with '*' whitelist a prefix.
 
       "x-sandstorm-app-*",     # For new headers introduced by Sandstorm apps.
-
-      "range",                 # Range requests.
 
       "oc-total-length",       # Owncloud client
       "oc-chunk-size",         # Owncloud client
@@ -294,12 +289,8 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
       imATeapot            @10 $httpStatus(id = 418, title = "I'm a teapot");
       unprocessableEntity  @12 $httpStatus(id = 422, title = "Unprocessable Entity");
 
-      unauthorized        @13 $httpStatus(id = 401, title = "Unauthorized");
-      tooManyRequests     @14 $httpStatus(id = 429, title = "Too Many Requests");
-      # An upstream API authentication failure is not a Sandstorm login challenge.
-      # WWW-Authenticate remains excluded from the response header whitelist.
-
       # Not applicable:
+      #   401 Unauthorized:  We don't do HTTP authentication.
       #   402 Payment Required:  LOL
       #   407 Proxy Authentication Required:  Not a proxy.
       #   408 Request Timeout:  Not possible; the entire request is provided with the call.
@@ -309,15 +300,6 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
       #   416 Requested Range Not Satisfiable:  Ranges not implemented (might be later).
       #   417 Expectation Failed:  Like 412.
       #   Others:  Not standard.
-    }
-
-    enum ServerErrorCode {
-      internalServerError @0 $httpStatus(id = 500, title = "Internal Server Error");
-      notImplemented @1 $httpStatus(id = 501, title = "Not Implemented");
-      badGateway @2 $httpStatus(id = 502, title = "Bad Gateway");
-      serviceUnavailable @3 $httpStatus(id = 503, title = "Service Unavailable");
-      gatewayTimeout @4 $httpStatus(id = 504, title = "Gateway Timeout");
-      httpVersionNotSupported @5 $httpStatus(id = 505, title = "HTTP Version Not Supported");
     }
 
     union {
@@ -420,8 +402,8 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
       serverError :group {
         # HTTP 5xx-level error.  The platform will generate a suitable error page.
         #
-        statusCode @23 :ServerErrorCode = internalServerError;
-        # Older readers ignore this field and continue reporting 500.
+        # We don't support status codes here because basically none of them are applicable anyway
+        # except 500.
 
         descriptionHtml @9 :Text;
         # Optional extended description of the error, as an HTML document.
@@ -461,9 +443,6 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
       # Values in this list that end with '*' whitelist a prefix.
 
       "x-sandstorm-app-*",     # For new headers introduced by Sandstorm apps.
-
-      "accept-ranges",         # Range requests.
-      "content-range",         # Range requests.
 
       "x-oc-mtime",            # Owncloud protocol
     ];
@@ -566,6 +545,9 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
   # * Caching:
   #   * Cache-Control
   #   * If-*
+  # * Range requests:
+  #   * Range
+  #
   # Request headers that could be added later, but don't seem terribly important:
   # * Accept
   # * Accept-Charset
@@ -610,6 +592,10 @@ interface WebSession @0xa50711a14d35a8ce extends(Grain.UiSession) {
   #   * Expires
   #   * Last-Modified
   #   * Vary (but Sandstorm will always add "Authorization")
+  # * Range requests:
+  #   * Accept-Ranges
+  #   * Content-Range
+  #
   # Response headers that could be added later, but don't seem terribly important:
   # * Allow
   # * Content-Location

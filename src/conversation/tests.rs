@@ -569,21 +569,15 @@ async fn capability_save_restore_and_profile_use_native_interface() {
         .get_root_as_reader::<crate::powerbox_capnp::powerbox_descriptor::Reader>()
         .unwrap();
     let tag = descriptor.get_tags().unwrap().get(0);
-    let info = tag.get_display_info().unwrap();
-    assert_eq!(
-        info.get_title().unwrap().get_default_text().unwrap(),
-        wire::PROVIDER_TITLE
-    );
-    assert_eq!(
-        info.get_verb_phrase().unwrap().get_default_text().unwrap(),
-        wire::PROVIDER_VERB_PHRASE
-    );
-    assert_eq!(
-        info.get_description().unwrap().get_default_text().unwrap(),
-        wire::PROVIDER_DESCRIPTION
-    );
     use capnp::traits::HasTypeId;
     assert_eq!(tag.get_id(), wire::conversation_provider::Client::TYPE_ID);
+    let profile = tag.get_value().get_as::<wire::profile::Reader>().unwrap();
+    assert!(
+        profile.get_text()
+            && profile.get_images()
+            && profile.get_tools()
+            && profile.get_streaming()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

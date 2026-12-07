@@ -1,6 +1,6 @@
 # LLM Gateway
 
-LLM Gateway lets Sandstorm apps use language models through a shared conversation API. Configure a provider in a gateway grain, then grant another app access through the Powerbox. The gateway connects to the upstream provider through Sandstorm’s Outgoing HTTP capability.
+LLM Gateway lets Sandstorm apps use language models through a shared conversation API. Configure a provider in a gateway grain, then grant another app access through the Powerbox. The gateway connects to the model provider through an Outbound HTTP connector grain.
 
 ## Features
 
@@ -20,7 +20,7 @@ spktool vm create
 spktool dev
 ```
 
-Open the development Sandstorm server, create an LLM Gateway grain, and select **Connect Provider** in settings. The server needs support for Outgoing HTTP and the Sandstorm HTTP bridge app hooks. To build a distributable package, stop the dev session and run:
+On upstream Sandstorm, install the [Outbound HTTP shim](https://github.com/mnutt/outbound-http-shim) and have an administrator grant its connector grain TCP network access. Create an LLM Gateway grain, choose **Connect Provider** in settings, and select the connector in the Powerbox. To build a distributable package, stop the dev session and run:
 
 ```sh
 spktool pack dist/llm-gateway.spk

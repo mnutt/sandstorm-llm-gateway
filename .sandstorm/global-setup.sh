@@ -109,13 +109,6 @@ if [[ "${HAS_RUNTIME_ENV}" == true ]]; then
             /opt/sandstorm/sandstorm.conf
 fi
 
-# Custom development builds must not be replaced by the public update channel.
-if [[ -n "${SANDSTORM_DOWNLOAD_URL:-}" ]]; then
-    sudo sed --in-place='' \
-        --expression='s/^UPDATE_CHANNEL=.*/UPDATE_CHANNEL=none/' \
-        /opt/sandstorm/sandstorm.conf
-fi
-
 # Force vagrant-spk to use the strict CSP, see sandstorm#3424 for details.
 echo 'ALLOW_LEGACY_RELAXED_CSP=false' >> /opt/sandstorm/sandstorm.conf
 

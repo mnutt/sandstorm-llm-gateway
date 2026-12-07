@@ -52,7 +52,6 @@ pub fn descriptor(mut d: powerbox_capnp::powerbox_descriptor::Builder<'_>) {
     let mut tags = d.reborrow().init_tags(1);
     let mut tag = tags.reborrow().get(0);
     tag.set_id(wire::conversation_provider::Client::TYPE_ID);
-    display_info(tag.reborrow().init_display_info());
     codec::profile(tag.init_value().init_as::<wire::profile::Builder>());
 }
 pub fn start_bridge(context: AppContext) -> OfferSender {
