@@ -8,7 +8,7 @@ lib64
 opt/app/public/app.js
 opt/app/public/index.html
 opt/app/public/styles.css
-opt/app/target/release/llm-proxy
+opt/app/target/release/llm-gateway
 proc/cpuinfo
 sandstorm-http-bridge
 sandstorm-http-bridge-config

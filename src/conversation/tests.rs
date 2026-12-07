@@ -751,7 +751,7 @@ fn ollama_responses_tool_round_trip() {
 }
 
 /// Run inside a configured development grain, where /tmp/sandstorm-api and
-/// /var/llm-proxy/app-state.json refer to the real bridge and saved grant.
+/// /var/llm-gateway/app-state.json refer to the real bridge and saved grant.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a development grain connected to a local Ollama model"]
 async fn live_ollama_through_sandstorm() {

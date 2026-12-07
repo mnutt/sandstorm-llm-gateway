@@ -20,7 +20,7 @@ const pkgdef :Spk.PackageDefinition = (
     # This manifest is included in your app package to tell Sandstorm
     # about your app.
 
-    appTitle = (defaultText = "Conversation Gateway"),
+    appTitle = (defaultText = "LLM Gateway"),
 
     appVersion = 5,  # Increment this for every release.
 
@@ -117,7 +117,7 @@ const pkgdef :Spk.PackageDefinition = (
       # in an app store. Note that the Markdown is not permitted to contain HTML nor image tags (but
       # you can include a list of screenshots separately).
 
-      shortDescription = (defaultText = "Conversation gateway"),
+      shortDescription = (defaultText = "LLM Gateway"),
       # A very short (one-to-three words) description of what the app does. For example,
       # "Document editor", or "Notetaking", or "Email client". This will be displayed under the app
       # title in the grid view in the app market.
@@ -212,11 +212,11 @@ const bridgeConfig :Spk.BridgeConfig = (
 
 const myCommand :Spk.Manifest.Command = (
   # Here we define the command used to start up your server.
-  argv = ["/sandstorm-http-bridge", "8000", "--", "/opt/app/target/release/llm-proxy"],
+  argv = ["/sandstorm-http-bridge", "8000", "--", "/opt/app/target/release/llm-gateway"],
   environ = [
     # Note that this defines the *entire* environment seen by your app.
     (key = "PATH", value = "/usr/local/bin:/usr/bin:/bin"),
-    (key = "LLM_PROXY_APP_ROOT", value = "/opt/app"),
+    (key = "LLM_GATEWAY_APP_ROOT", value = "/opt/app"),
     (key = "SANDSTORM", value = "1"),
     # Export SANDSTORM=1 into the environment, so that apps running within Sandstorm
     # can detect if $SANDSTORM="1" at runtime, switching UI and/or backend to use

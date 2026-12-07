@@ -39,9 +39,9 @@ capnp::generated_code!(pub mod gateway_capnp);
 
 const PORT: u16 = 8000;
 const DEFAULT_APP_ROOT: &str = "/opt/app";
-const DATA_DIR: &str = "/var/llm-proxy";
-const APP_STATE_PATH: &str = "/var/llm-proxy/app-state.json";
-const REQUEST_LOG_PATH: &str = "/var/llm-proxy/request-log.json";
+const DATA_DIR: &str = "/var/llm-gateway";
+const APP_STATE_PATH: &str = "/var/llm-gateway/app-state.json";
+const REQUEST_LOG_PATH: &str = "/var/llm-gateway/request-log.json";
 #[derive(Clone)]
 struct AppContext {
     state: Arc<Mutex<PersistedState>>,
@@ -343,7 +343,7 @@ fn run() -> Result<(), String> {
         let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], PORT)))
             .await
             .map_err(|err| format!("failed to bind port {PORT}: {err}"))?;
-        eprintln!("sandstorm-llm-proxy listening on {PORT}");
+        eprintln!("sandstorm-llm-gateway listening on {PORT}");
         axum::serve(listener, app)
             .await
             .map_err(|err| format!("server failed: {err}"))
@@ -351,7 +351,7 @@ fn run() -> Result<(), String> {
 }
 
 fn app_root() -> PathBuf {
-    std::env::var_os("LLM_PROXY_APP_ROOT")
+    std::env::var_os("LLM_GATEWAY_APP_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_APP_ROOT))
 }

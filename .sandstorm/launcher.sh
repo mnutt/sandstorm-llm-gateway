@@ -33,4 +33,4 @@ export PATH="$CARGO_HOME/bin:$PATH"
 # appropriate for your application.
 cd /opt/app
 
-exec /opt/app/target/release/llm-proxy
+exec /opt/app/target/release/llm-gateway
