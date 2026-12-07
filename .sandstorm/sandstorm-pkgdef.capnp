@@ -140,13 +140,9 @@ const bridgeConfig :Spk.BridgeConfig = (
     saveIdentityCaps = true,
     expectAppHooks = true,
     viewInfo = (
-      matchRequests = [(tags = [(id = 0xbd5a94357d46e6aa, value = .conversationProfile,
-        displayInfo = (
-          title = (defaultText = Conversation.providerTitle),
-          verbPhrase = (defaultText = Conversation.providerVerbPhrase),
-          description = (defaultText = Conversation.providerDescription),
-        ),
-      )])],
+      # Keep static matching compatible with the stock Sandstorm package schema.
+      # The runtime offer supplies the conversation provider's display text.
+      matchRequests = [(tags = [(id = 0xbd5a94357d46e6aa, value = .conversationProfile)])],
       permissions = [
         (
           name = "configure",
