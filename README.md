@@ -20,10 +20,15 @@ spktool vm create
 spktool dev
 ```
 
-On upstream Sandstorm, install the [Outbound HTTP shim](https://github.com/mnutt/outbound-http-shim) and have an administrator grant its connector grain TCP network access. Create an LLM Gateway grain, choose **Connect Provider** in settings, and select the connector in the Powerbox. To build a distributable package, stop the dev session and run:
+On upstream Sandstorm, install the [Outbound HTTP shim](https://github.com/mnutt/outbound-http-shim) and have an administrator grant its connector grain TCP network access. Create an LLM Gateway grain, choose **Connect Provider** in settings, and select the connector in the Powerbox. To build a distributable package, stop the dev session and enter the VM with `spktool vm ssh`. Run the following inside the VM with the app signing key available in the mounted keyring:
 
 ```sh
-spktool pack dist/llm-gateway.spk
+cd /opt/app
+.sandstorm/build.sh
+cd .sandstorm
+spk pack --keyring=/host-dot-sandstorm/sandstorm-keyring \
+  --pkg-def=sandstorm-pkgdef.capnp:pkgdef ../dist/llm-gateway.spk
+spk verify --details ../dist/llm-gateway.spk
 ```
 
 ## License
